@@ -11,6 +11,7 @@ reasons:
 import importlib
 
 __all__ = [
+    "AeroRealtimeProcessor",
     "BagelProcessor",
     "CohereASRProcessor",
     "Cosmos3EdgeProcessor",
@@ -49,6 +50,7 @@ __all__ = [
 ]
 
 _CLASS_TO_MODULE: dict[str, str] = {
+    "AeroRealtimeProcessor": "vllm.transformers_utils.processors.aero_realtime",
     "BagelProcessor": "vllm.transformers_utils.processors.bagel",
     "CohereASRProcessor": "vllm.transformers_utils.processors.cohere_asr",
     "Cosmos3EdgeProcessor": "vllm.transformers_utils.processors.cosmos3_edge",
