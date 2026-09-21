@@ -25,7 +25,7 @@ SAMPLE_RATE = 16000
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Stream synchronized video and audio through Aero Realtime"
+        description="Stream synchronized video and audio through Aero Realtime."
     )
     parser.add_argument(
         "--model",

@@ -31,7 +31,7 @@ from vllm.sampling_params import RequestOutputKind, SamplingParams
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 
-from aero_realtime_streaming import iter_chunks, load_sample
+from streaming import iter_chunks, load_sample
 
 DEFAULT_MODEL = "/sn-post/kckczhang/checkpoints/aero-realtime-4B"
 DEFAULT_VIDEO_PATH = "/sn-post/kckczhang/aero-realtime/assets/demo.mp4"
