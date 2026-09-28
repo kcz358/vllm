@@ -130,13 +130,13 @@ class AeroRealtimeCodecMultiModalProcessor(AeroRealtimeMultiModalProcessor):
                 mm_items, hf_processor_mm_kwargs, out_mm_kwargs
             )
         if video_items is not None:
-            counts = [
+            video_counts = [
                 int(value) // config.codec_block_size**2
                 for value in video_items
             ]
 
             def replace_video(item_idx: int) -> list[int]:
-                return [config.video_token_index] * counts[item_idx]
+                return [config.video_token_index] * video_counts[item_idx]
 
             updates.append(
                 PromptReplacement(
@@ -147,10 +147,10 @@ class AeroRealtimeCodecMultiModalProcessor(AeroRealtimeMultiModalProcessor):
             )
         audio_items = out_mm_kwargs.get_data().get("audio_chunks_per_item")
         if audio_items is not None:
-            counts = [int(value) for value in audio_items]
+            audio_counts = [int(value) for value in audio_items]
 
             def replace_audio(item_idx: int) -> list[int]:
-                return [config.audio_token_index] * counts[item_idx]
+                return [config.audio_token_index] * audio_counts[item_idx]
 
             updates.append(
                 PromptReplacement(
@@ -288,6 +288,7 @@ class AeroRealtimeCodecForConditionalGeneration(
         )
         self.use_deepstack = False
         self.deepstack_num_level = 0
+        self.multiscale_dim = 0
 
     @staticmethod
     def _get_video_token_count(processor: object, video: object) -> int:
@@ -324,6 +325,11 @@ class AeroRealtimeCodecForConditionalGeneration(
                 parts.append("<|audio_end|>")
                 state.audio_segment_open = False
             parts.append(text_prefix)
+        if num_audio_tokens > 0:
+            if not state.audio_segment_open:
+                parts.append("<|audio_start|>")
+                state.audio_segment_open = True
+            parts.append("<|audio_pad|>")
         if num_video_tokens > 0:
             if state.audio_segment_open:
                 parts.append("<|audio_end|>")
@@ -333,11 +339,6 @@ class AeroRealtimeCodecForConditionalGeneration(
             parts.append("<|vision_start|>")
             parts.extend(["<|video_pad|>"] * num_video_tokens)
             parts.append("<|vision_end|>")
-        if num_audio_tokens > 0:
-            if not state.audio_segment_open:
-                parts.append("<|audio_start|>")
-                state.audio_segment_open = True
-            parts.append("<|audio_pad|>")
         return tokenizer.encode("".join(parts)) if parts else []
 
     def _parse_and_validate_multimodal_inputs(self, **kwargs: object):

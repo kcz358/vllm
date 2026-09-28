@@ -73,6 +73,9 @@ from vllm.utils.tensor_schema import TensorShape
 
 def _aero_field_config(hf_inputs):
     chunks = hf_inputs["audio_chunks_per_item"]
+    hf_inputs["text_stream_ids"] = torch.as_tensor(
+        hf_inputs["text_stream_ids"]
+    ).reshape(-1)
     fields = {
         "input_features": MultiModalFieldConfig.flat_from_sizes("audio", chunks),
         "audio_chunks_per_item": MultiModalFieldConfig.batched(
@@ -97,7 +100,10 @@ def _combine_audio_and_text_embeddings(
     lengths = [embedding.shape[0] for embedding in audio_embeddings]
     text_stream_ids = text_stream_ids.reshape(-1)
     if sum(lengths) != text_stream_ids.numel():
-        raise ValueError("feedback count must match audio embedding count")
+        raise ValueError(
+            f"feedback count {text_stream_ids.numel()} must match audio "
+            f"embedding count {sum(lengths)}"
+        )
     text = embed_tokens(text_stream_ids.long()).split(lengths)
     return tuple(
         audio + feedback.to(audio.dtype)
@@ -1048,30 +1054,40 @@ class AeroRealtimeForConditionalGeneration(
 
     @staticmethod
     def _split_embeddings_by_count(
-        embeddings: Sequence[torch.Tensor], counts: Sequence[int]
+        embeddings: Sequence[torch.Tensor],
+        counts: Sequence[tuple[int, int]],
+        embedding_dims: dict[int, int] | None = None,
     ) -> dict[int, torch.Tensor]:
         result: dict[int, torch.Tensor] = {}
-        embedding_idx = 0
-        embedding_offset = 0
+        embedding_offsets = [0] * len(embeddings)
         for token_id, count in counts:
             parts: list[torch.Tensor] = []
             remaining = count
-            while remaining > 0 and embedding_idx < len(embeddings):
-                embedding = embeddings[embedding_idx]
+            expected_dim = (
+                embedding_dims.get(token_id) if embedding_dims else None
+            )
+            for embedding_idx, embedding in enumerate(embeddings):
+                embedding_offset = embedding_offsets[embedding_idx]
+                if embedding_offset == embedding.shape[0]:
+                    continue
+                if expected_dim is not None and embedding.shape[-1] != expected_dim:
+                    continue
                 available = embedding.shape[0] - embedding_offset
                 take = min(remaining, available)
                 parts.append(
                     embedding[embedding_offset : embedding_offset + take]
                 )
-                embedding_offset += take
+                embedding_offsets[embedding_idx] += take
                 remaining -= take
-                if embedding_offset == embedding.shape[0]:
-                    embedding_idx += 1
-                    embedding_offset = 0
+                if remaining == 0:
+                    break
             if remaining != 0:
                 raise ValueError("Multimodal embedding/token count mismatch")
             result[token_id] = torch.cat(parts, dim=0)
-        if embedding_idx != len(embeddings) or embedding_offset != 0:
+        if any(
+            offset != embedding.shape[0]
+            for offset, embedding in zip(embedding_offsets, embeddings)
+        ):
             raise ValueError("Multimodal embedding/token count mismatch")
         return result
 
@@ -1106,6 +1122,11 @@ class AeroRealtimeForConditionalGeneration(
         modality_embeddings = self._split_embeddings_by_count(
             multimodal_embeddings,
             [(token_id, count) for token_id, count in modality_counts if count],
+            {
+                self.config.image_token_id: self.visual_dim + self.multiscale_dim,
+                self.config.video_token_id: self.visual_dim + self.multiscale_dim,
+                self.config.audio_token_id: self.config.text_config.hidden_size,
+            },
         )
         modality_offsets = dict.fromkeys(modality_embeddings, 0)
 
