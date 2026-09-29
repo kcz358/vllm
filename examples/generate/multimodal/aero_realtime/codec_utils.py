@@ -92,7 +92,9 @@ def preprocess_codec_video(
         images_per_group=images_per_group,
         patch=16,
         block_size=2,
+        max_pixels=360448,
         avoid_keyframes=False,
+        thread_count=1,
         adaptive_gop=False,
         decode_backend="cv_reader_pixels",
     )

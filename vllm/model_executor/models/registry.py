@@ -350,6 +350,10 @@ _MULTIMODAL_MODELS = {
         "aero_realtime_codec",
         "AeroRealtimeCodecForConditionalGeneration",
     ),
+    "AeroRealtimeStreamForConditionalGeneration": (
+        "aero_realtime_stream",
+        "AeroRealtimeStreamForConditionalGeneration",
+    ),
     "AriaForConditionalGeneration": ("aria", "AriaForConditionalGeneration"),
     "AudioFlamingo3ForConditionalGeneration": (
         "audioflamingo3",

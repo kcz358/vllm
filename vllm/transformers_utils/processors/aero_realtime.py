@@ -542,7 +542,7 @@ class AeroRealtimeProcessor(ProcessorMixin):
         # 7. Build text_stream_ids — only in streaming mode (audio present)
         # ==============================================================
         text_stream_outputs = {}
-        if text_inputs and audio_inputs:
+        if text_inputs and audio_inputs and self._uses_text_stream_ids():
             feedback_id = (
                 aero_text_stream_id
                 if aero_text_stream_id is not None
@@ -861,6 +861,9 @@ class AeroRealtimeProcessor(ProcessorMixin):
     # ------------------------------------------------------------------
     # Text stream construction
     # ------------------------------------------------------------------
+
+    def _uses_text_stream_ids(self) -> bool:
+        return True
 
     def _build_text_stream_ids(
         self,

@@ -71,6 +71,7 @@ class LazyConfigDict(dict):
 
 _CONFIG_REGISTRY: dict[str, type[PretrainedConfig]] = LazyConfigDict(
     aero_realtime_codec="AeroRealtimeCodecConfig",
+    aero_realtime_stream="AeroRealtimeStreamConfig",
     afmoe="AfmoeConfig",
     axk1="AXK1Config",
     bagel="BagelConfig",

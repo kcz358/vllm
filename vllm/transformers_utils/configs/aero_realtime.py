@@ -259,6 +259,23 @@ class AeroRealtimeCodecConfig(AeroRealtimeConfig):
         self.require_explicit_position_ids = bool(require_explicit_position_ids)
 
 
+class AeroRealtimeStreamConfig(AeroRealtimeCodecConfig):
+    model_type = "aero_realtime_stream"
+
+    def __init__(
+        self,
+        *args,
+        rt_13hz_token_index: int | None = None,
+        rt_25hz_token_index: int | None = None,
+        rt_fill_token_index: int | None = None,
+        **kwargs,
+    ) -> None:
+        super().__init__(*args, **kwargs)
+        self.rt_13hz_token_index = rt_13hz_token_index
+        self.rt_25hz_token_index = rt_25hz_token_index
+        self.rt_fill_token_index = rt_fill_token_index
+
+
 AutoConfig.register(
     AeroRealtimeAudioEncoderConfig.model_type,
     AeroRealtimeAudioEncoderConfig,
@@ -274,10 +291,16 @@ AutoConfig.register(
     AeroRealtimeCodecConfig,
     exist_ok=True,
 )
+AutoConfig.register(
+    AeroRealtimeStreamConfig.model_type,
+    AeroRealtimeStreamConfig,
+    exist_ok=True,
+)
 
 
 __all__ = [
     "AeroRealtimeAudioEncoderConfig",
     "AeroRealtimeCodecConfig",
     "AeroRealtimeConfig",
+    "AeroRealtimeStreamConfig",
 ]
