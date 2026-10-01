@@ -420,8 +420,9 @@ class AeroRealtimeCodecForConditionalGeneration(
             text_len = len(input_tokens) - token_offset
             text = np.arange(cursor, cursor + text_len, dtype=np.int64)
             positions.append(np.broadcast_to(text, (3, text_len)))
+            cursor += text_len
         result = np.concatenate(positions, axis=1)
-        delta = int(result.max() + 1 - len(input_tokens))
+        delta = cursor - len(input_tokens)
         return torch.from_numpy(result), delta
 
     def _process_video_input(self, video_input) -> tuple[torch.Tensor, ...]:
@@ -432,6 +433,7 @@ class AeroRealtimeCodecForConditionalGeneration(
         frame_counts = video_input["video_frame_patch_counts"]
         grids = video_input["video_source_grid_hw"]
         patch_sizes = video_input.get("video_num_patches")
+        frame_sizes = video_input.get("video_num_frames")
         if isinstance(patches, (list, tuple)):
             results = []
             for patch, pos, count, grid in zip(
@@ -439,6 +441,18 @@ class AeroRealtimeCodecForConditionalGeneration(
             ):
                 results.append(self.visual.forward_sparse(patch, pos, count, grid))
             return tuple(results)
+        if patch_sizes is not None and len(patch_sizes) > 1:
+            assert frame_sizes is not None
+            patch_splits = patches.split([int(value) for value in patch_sizes])
+            position_splits = positions.split([int(value) for value in patch_sizes])
+            frame_splits = frame_counts.split([int(value) for value in frame_sizes])
+            grid_splits = grids.split([int(value) for value in frame_sizes])
+            return tuple(
+                self.visual.forward_sparse(patch, pos, count, grid)
+                for patch, pos, count, grid in zip(
+                    patch_splits, position_splits, frame_splits, grid_splits, strict=True
+                )
+            )
         output = self.visual.forward_sparse(patches, positions, frame_counts, grids)
         if patch_sizes is None:
             return (output,)

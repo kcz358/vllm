@@ -29,6 +29,7 @@ from vllm.model_executor.models.qwen3_vl import Qwen3LLMForCausalLM
 from vllm.model_executor.models.utils import maybe_prefix
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig
+from vllm.multimodal.parse import DictEmbeddingItems
 from vllm.transformers_utils.configs.aero_realtime import AeroRealtimeStreamConfig
 from vllm.transformers_utils.processors.aero_realtime import AeroRealtimeProcessor
 
@@ -89,6 +90,31 @@ class AeroRealtimeStreamProcessingInfo(AeroRealtimeCodecProcessingInfo):
         self, **kwargs: object
     ) -> VoxtralRealtimeFeatureExtractor:
         return self.get_hf_processor(**kwargs).feature_extractor
+
+    def get_data_parser(self):
+        parser = super().get_data_parser()
+        parse_audio = parser._parse_audio_data
+
+        def parse_audio_data(data):
+            if isinstance(data, dict) and "audio_chunks_per_item" in data:
+                return DictEmbeddingItems(
+                    data,
+                    modality="audio",
+                    required_fields={
+                        "input_features", "audio_attention_mask", "audio_chunks_per_item"
+                    },
+                    fields_factory=lambda fields: {
+                        "input_features": MultiModalFieldConfig.batched("audio"),
+                        "audio_attention_mask": MultiModalFieldConfig.batched("audio"),
+                        "audio_chunks_per_item": MultiModalFieldConfig.batched(
+                            "audio", keep_on_cpu=True
+                        ),
+                    },
+                )
+            return parse_audio(data)
+
+        parser._parse_audio_data = parse_audio_data
+        return parser
 
 
 class AeroRealtimeStreamMultiModalProcessor(AeroRealtimeCodecMultiModalProcessor):
