@@ -43,7 +43,7 @@ Ground truth for the training-side layout:
     -> AeroRealtimeStreamDataProcessor._build_codec_sequence
 
 ==============================================================================
-Incremental inference
+Incremental inference and batching
 ==============================================================================
 
 Each window supplies only its new audio, video, and text to one resumable
@@ -51,7 +51,9 @@ request. The decision and optional body are separate streaming input chunks
 with their own sampling parameters. The final sampled token of each chunk is
 reintroduced in the next prompt because the scheduler has not computed its KV.
 
-==============================================================================
+Multiple samples (each ``--video-path`` / ``--messages-json`` pair) are driven
+as concurrent resumable requests on one engine, so the engine continuous-batches
+their windows.
 """
 
 from __future__ import annotations
@@ -65,7 +67,10 @@ import tempfile
 import time
 import uuid
 from collections.abc import AsyncGenerator
+from dataclasses import dataclass, field
+from functools import partial
 
+import numpy as np
 import torch
 
 from vllm.engine.arg_utils import AsyncEngineArgs
@@ -83,17 +88,38 @@ DEFAULT_MODEL = (
 DEFAULT_VIDEO = "/sn-post/kckczhang/aero-realtime/assets/demo.mp4"
 
 
+def _extend_rope_cache(config, max_position_embeddings: int):
+    config.get_text_config().max_position_embeddings = max_position_embeddings
+    return config
+
+
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="Streaming Aero Realtime Stream QA")
     parser.add_argument("--model", default=DEFAULT_MODEL)
-    parser.add_argument("--video-path", default=DEFAULT_VIDEO)
+    parser.add_argument(
+        "--video-path",
+        action="append",
+        default=None,
+        help="Local video per sample. Repeat to batch multiple samples.",
+    )
+    parser.add_argument(
+        "--messages-json",
+        action="append",
+        default=None,
+        help="Per-sample messages JSON. Repeat to batch multiple samples.",
+    )
     parser.add_argument("--sample-fps", type=float, default=30.0)
     parser.add_argument("--max-duration", type=float, default=None)
     parser.add_argument("--ask-second", type=int, default=4)
     parser.add_argument("--start-second", type=int, default=0)
     parser.add_argument("--question", default="What is happening now?")
-    parser.add_argument("--messages-json", default=None)
     parser.add_argument("--max-model-len", type=int, default=32768)
+    parser.add_argument(
+        "--mrope-max-position-embeddings",
+        type=int,
+        default=524288,
+        help="Extend the text RoPE cache so long streams do not exceed it.",
+    )
     parser.add_argument("--gpu-memory-utilization", type=float, default=0.8)
     parser.add_argument("--tensor-parallel-size", type=int, default=1)
     parser.add_argument("--temperature", type=float, default=0.7)
@@ -159,48 +185,96 @@ def _prepare_video(path: str, sample_fps: float, max_duration: float | None):
         return preprocess_codec_video(converted, sample_fps=sample_fps)
 
 
-async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None:
+def _load_schedule(path: str | None) -> dict[int, list[str]]:
+    if not path:
+        return {}
+    with open(path, encoding="utf-8") as file:
+        messages = json.load(file)
+    scheduled: dict[int, list[str]] = {}
+    for message in messages:
+        if message.get("role") != "user" or message.get("time") is None:
+            continue
+        parts = [
+            item["text"]
+            for item in message.get("content", [])
+            if item.get("type") == "text" and item.get("text")
+        ]
+        if parts:
+            scheduled.setdefault(max(0, int(message["time"])), []).extend(parts)
+    return scheduled
+
+
+@dataclass
+class _Sample:
+    index: int
+    video_path: str
+    codec: object
+    audio: np.ndarray
+    scheduled_text: dict[int, list[str]]
+    n_windows: int
+    feedback: asyncio.Queue = field(default_factory=asyncio.Queue)
+    frame_cursor: int = 0
+    context_tokens: int = 0
+    carry: list[int] = field(default_factory=list)
+    output_text: list[str] = field(default_factory=list)
+
+    def tag(self) -> str:
+        return f"[s{self.index}]"
+
+
+def _load_samples(args: argparse.Namespace) -> list[_Sample]:
+    videos = args.video_path or [DEFAULT_VIDEO]
+    jsons = args.messages_json or [None]
+    count = max(len(videos), len(jsons))
+    videos = videos * count if len(videos) == 1 else videos
+    jsons = jsons * count if len(jsons) == 1 else jsons
+    if len(videos) != count or len(jsons) != count:
+        raise ValueError("--video-path and --messages-json must be equal length")
+    samples = []
+    for index, (video_path, messages_json) in enumerate(zip(videos, jsons)):
+        codec = _prepare_video(video_path, args.sample_fps, args.max_duration)
+        audio = load_video_audio(video_path)
+        if args.max_duration is not None:
+            audio = audio[: round(args.max_duration * SAMPLE_RATE)]
+        n_windows = math.ceil(len(audio) / SAMPLE_RATE)
+        if not 0 <= args.start_second < n_windows:
+            raise ValueError("start-second must be within the video duration")
+        samples.append(
+            _Sample(
+                index=index,
+                video_path=video_path,
+                codec=codec,
+                audio=audio,
+                scheduled_text=_load_schedule(messages_json),
+                n_windows=n_windows,
+            )
+        )
+    return samples
+
+
+async def run_stream(args: argparse.Namespace) -> None:
     total_start = time.perf_counter()
-    scheduled_text: dict[int, list[str]] = {}
-    if args.messages_json:
-        with open(args.messages_json, encoding="utf-8") as file:
-            messages = json.load(file)
-        for message in messages:
-            if message.get("role") != "user" or message.get("time") is None:
-                continue
-            parts = [
-                item["text"]
-                for item in message.get("content", [])
-                if item.get("type") == "text" and item.get("text")
-            ]
-            if parts:
-                scheduled_text.setdefault(max(0, int(message["time"])), []).extend(
-                    parts
-                )
-    codec = _prepare_video(
-        args.video_path, sample_fps=args.sample_fps,
-        max_duration=args.max_duration,
-    )
-    audio = load_video_audio(args.video_path)
-    if args.max_duration is not None:
-        audio = audio[: round(args.max_duration * SAMPLE_RATE)]
-    n_windows = math.ceil(len(audio) / SAMPLE_RATE)
-    if not 0 <= args.start_second < n_windows:
-        raise ValueError("start-second must be within the video duration")
+    samples = _load_samples(args)
+    max_windows = max(sample.n_windows for sample in samples)
+
     engine = AsyncLLM.from_engine_args(
         AsyncEngineArgs(
             model=args.model,
             enforce_eager=True,
             max_model_len=args.max_model_len,
-            max_num_seqs=1,
+            max_num_seqs=len(samples),
             gpu_memory_utilization=args.gpu_memory_utilization,
             tensor_parallel_size=args.tensor_parallel_size,
             limit_mm_per_prompt={
-                "video": max(128, args.start_second + 1),
-                "audio": max(128, args.start_second + 1),
+                "video": max(128, max_windows),
+                "audio": max(128, max_windows),
             },
             mm_processor_cache_gb=0,
             enable_mm_embeds=True,
+            hf_overrides=partial(
+                _extend_rope_cache,
+                max_position_embeddings=args.mrope_max_position_embeddings,
+            ),
         )
     )
     tokenizer = engine.tokenizer
@@ -218,28 +292,37 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
         output_kind=RequestOutputKind.DELTA,
         skip_clone=True,
     )
+    body_params = SamplingParams(
+        temperature=args.temperature,
+        top_k=args.top_k,
+        top_p=args.top_p,
+        max_tokens=1,
+        output_kind=RequestOutputKind.DELTA,
+        skip_clone=True,
+    )
     rates = {
         config.rt_13hz_token_index: 13,
         config.rt_25hz_token_index: 25,
     }
-    feedback: asyncio.Queue[list[int]] = asyncio.Queue()
     inference_start = time.perf_counter()
 
-    async def inputs() -> AsyncGenerator[StreamingInput, None]:
-        frame_cursor = 0
-        context_tokens = 0
-        carry: list[int] = []
+    async def inputs(sample: _Sample) -> AsyncGenerator[StreamingInput, None]:
+        codec = sample.codec
         prefill_ids: list[int] = []
-        prefill_audio = []
-        prefill_video = []
-        for second in range(n_windows):
-            first = frame_cursor
+        prefill_audio: list[np.ndarray] = []
+        prefill_video: list[dict] = []
+        for second in range(sample.n_windows):
+            first = sample.frame_cursor
             while (
-                frame_cursor < len(codec.frame_pts)
-                and codec.frame_pts[frame_cursor] < second + 1
+                sample.frame_cursor < len(codec.frame_pts)
+                and codec.frame_pts[sample.frame_cursor] < second + 1
             ):
-                frame_cursor += 1
-            video = codec.items(first, frame_cursor) if frame_cursor > first else None
+                sample.frame_cursor += 1
+            video = (
+                codec.items(first, sample.frame_cursor)
+                if sample.frame_cursor > first
+                else None
+            )
             blocks = (
                 int(video["video_num_patches"].sum()) // config.codec_block_size**2
                 if video is not None
@@ -247,13 +330,11 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
             )
             if not blocks:
                 video = None
-            segment = audio[second * SAMPLE_RATE : (second + 1) * SAMPLE_RATE]
+            segment = sample.audio[second * SAMPLE_RATE : (second + 1) * SAMPLE_RATE]
             text = ""
-            if args.messages_json:
-                text = " ".join(scheduled_text.get(second, []))
-            elif offline and second == 0:
-                text = args.question
-            elif not offline and second == args.ask_second:
+            if sample.scheduled_text:
+                text = " ".join(sample.scheduled_text.get(second, []))
+            elif second == args.ask_second:
                 text = args.question
             window_ids = _window_prompt(tokenizer, blocks, True, text)
             if second < args.start_second:
@@ -262,9 +343,9 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
                 prefill_audio.append(segment)
                 if video is not None:
                     prefill_video.append(video)
-                context_tokens += len(window_ids) + 1
+                sample.context_tokens += len(window_ids) + 1
                 continue
-            context_tokens += len(window_ids)
+            sample.context_tokens += len(window_ids)
             if second == args.start_second and prefill_ids:
                 video_items = prefill_video + ([video] if video is not None else [])
                 mm_data: dict[str, object] = {"audio": prefill_audio + [segment]}
@@ -279,7 +360,7 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
                         )
                     mm_data["video"] = video_data
                 print(
-                    f"[prefill] seconds={args.start_second} "
+                    f"{sample.tag()} [prefill] seconds={args.start_second} "
                     f"context_tokens={len(prefill_ids)}",
                     flush=True,
                 )
@@ -288,7 +369,7 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
             if video is not None and not prefill_ids:
                 mm_data["video"] = video
             prompt = TokensPrompt(
-                prompt_token_ids=prefill_ids + carry + window_ids,
+                prompt_token_ids=prefill_ids + sample.carry + window_ids,
                 multi_modal_data=mm_data,
             )
             prefill_ids = []
@@ -308,29 +389,21 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
             if text:
                 input_parts.append(repr(text))
             print(
-                f"[input {second:04d}s] "
+                f"{sample.tag()} [input {second:04d}s] "
                 f"audio_samples={len(segment)} "
-                f"video_frames={frame_cursor - first} "
+                f"video_frames={sample.frame_cursor - first} "
                 f"video_blocks={blocks} "
-                f"context_tokens={context_tokens} "
+                f"context_tokens={sample.context_tokens} "
                 f"window={' '.join(input_parts)}",
                 flush=True,
             )
             yield StreamingInput(prompt=prompt, sampling_params=decision_params)
-            decision = await feedback.get()
+            decision = await sample.feedback.get()
             if len(decision) != 1:
                 raise RuntimeError(f"Expected one decision token, got {decision}")
             window_tokens = decision.copy()
             rate = rates.get(decision[0])
             if rate is not None:
-                body_params = SamplingParams(
-                    temperature=args.temperature,
-                    top_k=args.top_k,
-                    top_p=args.top_p,
-                    max_tokens=1,
-                    output_kind=RequestOutputKind.DELTA,
-                    skip_clone=True,
-                )
                 body: list[int] = []
                 previous = decision
                 for _ in range(rate):
@@ -338,7 +411,7 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
                         prompt=TokensPrompt(prompt_token_ids=previous),
                         sampling_params=body_params,
                     )
-                    generated = await feedback.get()
+                    generated = await sample.feedback.get()
                     if len(generated) != 1:
                         raise RuntimeError(f"Expected one body token, got {generated}")
                     if generated[0] == tokenizer.eos_token_id:
@@ -349,38 +422,53 @@ async def run_stream(args: argparse.Namespace, *, offline: bool = False) -> None
                 window_tokens += [config.rt_fill_token_index] * (rate - len(body))
                 window_tokens.append(tokenizer.eos_token_id)
                 if len(body) == rate:
-                    carry = body[-1:] + [tokenizer.eos_token_id]
+                    sample.carry = body[-1:] + [tokenizer.eos_token_id]
                 else:
-                    carry = window_tokens[-(rate - len(body) + 1) :]
+                    sample.carry = window_tokens[-(rate - len(body) + 1) :]
             else:
-                carry = decision
+                sample.carry = decision
             decoded_text = _format_window(tokenizer, window_tokens, config)
             token_names = tokenizer.convert_ids_to_tokens(window_tokens)
+            sample.output_text.append(decoded_text)
             print(
-                f"[output {second:04d}s] tokens={token_names} "
+                f"{sample.tag()} [output {second:04d}s] tokens={token_names} "
                 f"text={decoded_text!r}",
                 flush=True,
             )
             if args.verbose:
-                print(f"[output_ids {second:04d}s] {window_tokens}", flush=True)
-            context_tokens += len(window_tokens)
+                print(
+                    f"{sample.tag()} [output_ids {second:04d}s] {window_tokens}",
+                    flush=True,
+                )
+            sample.context_tokens += len(window_tokens)
 
-    try:
+    async def drive(sample: _Sample) -> None:
         generated: list[int] = []
         async for output in engine.generate(
-            inputs(), decision_params, f"aero-stream-{uuid.uuid4()}"
+            inputs(sample),
+            decision_params,
+            f"aero-stream-{sample.index}-{uuid.uuid4()}",
         ):
             if not output.outputs:
                 continue
             completion = output.outputs[0]
             generated.extend(completion.token_ids)
             if completion.finish_reason is not None:
-                feedback.put_nowait(generated)
+                sample.feedback.put_nowait(generated)
                 generated = []
+
+    try:
+        await asyncio.gather(*(drive(sample) for sample in samples))
         inference_seconds = time.perf_counter() - inference_start
+        for sample in samples:
+            print(
+                f"{sample.tag()} [sample] {''.join(sample.output_text)!r}",
+                flush=True,
+            )
         print(
-            f"[timing] video={n_windows}s inference={inference_seconds:.2f}s "
-            f"speed={n_windows / inference_seconds:.2f}x "
+            f"[timing] video={max_windows}s samples={len(samples)} "
+            f"inference={inference_seconds:.2f}s "
+            f"speed={max_windows / inference_seconds:.2f}x "
             f"total={time.perf_counter() - total_start:.2f}s",
             flush=True,
         )
