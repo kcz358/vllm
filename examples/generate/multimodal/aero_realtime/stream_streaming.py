@@ -70,6 +70,7 @@ from collections.abc import AsyncGenerator
 from dataclasses import dataclass, field
 from functools import partial
 
+import av
 import numpy as np
 import torch
 
@@ -233,7 +234,14 @@ def _load_samples(args: argparse.Namespace) -> list[_Sample]:
     samples = []
     for index, (video_path, messages_json) in enumerate(zip(videos, jsons)):
         codec = _prepare_video(video_path, args.sample_fps, args.max_duration)
-        audio = load_video_audio(video_path)
+        with av.open(video_path) as container:
+            has_audio = bool(container.streams.audio)
+            duration = container.duration / av.time_base
+        audio = (
+            load_video_audio(video_path)
+            if has_audio
+            else np.zeros(round(duration * SAMPLE_RATE), dtype=np.float32)
+        )
         if args.max_duration is not None:
             audio = audio[: round(args.max_duration * SAMPLE_RATE)]
         n_windows = math.ceil(len(audio) / SAMPLE_RATE)

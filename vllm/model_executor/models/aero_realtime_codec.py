@@ -397,23 +397,35 @@ class AeroRealtimeCodecForConditionalGeneration(
 
             patch_positions = feature.data["video_patch_positions"].data
             frame_counts = feature.data["video_frame_patch_counts"].data
-            frame_pts = feature.data["video_frame_pts"].data
+            grid_hw = feature.data["video_source_grid_hw"].data
             patch_positions = torch.as_tensor(patch_positions).reshape(-1, 3)
             frame_counts = torch.as_tensor(frame_counts).reshape(-1)
-            frame_pts = torch.as_tensor(frame_pts).reshape(-1)
+            grid_hw = torch.as_tensor(grid_hw).reshape(-1, 2)
+            unit = block_size**2
+            block_counts = frame_counts // unit
             merged = patch_positions[:, 1:] // block_size
-            block_coords = merged[:: block_size**2]
+            block_coords = merged[::unit]
             frame_ids = torch.repeat_interleave(
-                torch.arange(frame_counts.numel()),
-                frame_counts // block_size**2,
+                torch.arange(frame_counts.numel()), block_counts
             )
-            temporal = torch.round(frame_pts[frame_ids] * 1000).long()
-            visual = torch.stack(
-                [temporal, block_coords[:, 0], block_coords[:, 1]], dim=0
-            ).cpu().numpy()
+            # Per-frame starts advance by the full merged grid extent, matching
+            # dense Qwen3-VL get_vision_position_ids.  Zero-block frames emit no
+            # tokens and therefore consume no span.
+            extents = (grid_hw.max(dim=1).values // block_size).tolist()
+            frame_starts = np.empty(len(extents), dtype=np.int64)
+            span = cursor
+            for index, count in enumerate(block_counts.tolist()):
+                frame_starts[index] = span
+                if count:
+                    span += int(extents[index])
+            cursor = span
+            temporal = frame_starts[frame_ids.cpu().numpy()]
+            coords = block_coords.cpu().numpy()
+            visual = np.stack(
+                [temporal, coords[:, 0] + temporal, coords[:, 1] + temporal],
+                axis=0,
+            )
             positions.append(visual)
-            extent = int(block_coords.max().item()) + 1 if block_coords.numel() else 0
-            cursor = max(cursor, extent)
             token_offset = offset + feature.mm_position.length
 
         if token_offset < len(input_tokens):
