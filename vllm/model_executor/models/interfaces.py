@@ -169,6 +169,9 @@ class SupportsMultiModal(SupportsMultiModalEmbeddings, Protocol):
         MRO of your model class.
     """
 
+    supports_mm_encoder_reordering: ClassVar[bool] = False
+    """Whether encoder items can be batched by modality and restored afterward."""
+
     supports_multimodal_raw_input_only: ClassVar[bool] = False
     """
     A flag that indicates this model supports multi-modal inputs and processes

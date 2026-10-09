@@ -150,6 +150,10 @@ class EncoderRunner:
     def execute_mm_encoder(
         self, mm_kwargs: list[tuple[str, MultiModalKwargsItem]]
     ) -> list[torch.Tensor]:
+        item_order = None
+        if getattr(self.model, "supports_mm_encoder_reordering", False):
+            item_order = sorted(range(len(mm_kwargs)), key=lambda i: mm_kwargs[i][0])
+            mm_kwargs = [mm_kwargs[i] for i in item_order]
         encoder_outputs: list[torch.Tensor] = []
         for modality, num_items, mm_kwargs_batch in group_and_batch_mm_kwargs(
             mm_kwargs, device=self.device, pin_memory=PIN_MEMORY
@@ -169,6 +173,9 @@ class EncoderRunner:
             )
             sanity_check_mm_encoder_outputs(batch_outputs, expected_num_items=num_items)
             encoder_outputs.extend(batch_outputs)
+        if item_order is not None:
+            inverse_order = np.argsort(item_order)
+            encoder_outputs = [encoder_outputs[i] for i in inverse_order]
         return encoder_outputs
 
     @contextmanager

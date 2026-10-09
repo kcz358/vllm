@@ -42,6 +42,8 @@ from vllm.multimodal.parse import (
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
 from vllm.transformers_utils.configs.aero_realtime import AeroRealtimeStreamConfig
 from vllm.transformers_utils.processors.aero_realtime import AeroRealtimeProcessor
+from vllm.utils.cache import LRUCache
+from vllm.utils.torch_utils import async_tensor_h2d
 
 
 def _stream_video_field_config(
@@ -263,52 +265,78 @@ class ChunkedQwen2AudioEncoder(Qwen2AudioEncoder):
 
 
 class AeroRealtimeSparseVisionTransformer(Qwen3_VisionTransformer):
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self._sparse_grid_cache = LRUCache(capacity=16)
+
+    def _grid_interpolation(self, grid_h: int, grid_w: int):
+        key = (grid_h, grid_w, self.device, self.pos_embed.weight.dtype)
+        cached = self._sparse_grid_cache.get(key)
+        if cached is not None:
+            return cached
+        h = torch.linspace(
+            0, self.num_grid_per_side - 1, grid_h, device=self.device
+        )
+        w = torch.linspace(
+            0, self.num_grid_per_side - 1, grid_w, device=self.device
+        )
+        hf, wf = h.floor().long(), w.floor().long()
+        hc = (hf + 1).clamp(max=self.num_grid_per_side - 1)
+        wc = (wf + 1).clamp(max=self.num_grid_per_side - 1)
+        dh, dw = h - hf, w - wf
+        rows = torch.arange(grid_h, device=self.device).repeat_interleave(grid_w)
+        cols = torch.arange(grid_w, device=self.device).repeat(grid_h)
+        corners = torch.stack(
+            [
+                hf[rows] * self.num_grid_per_side + wf[cols],
+                hf[rows] * self.num_grid_per_side + wc[cols],
+                hc[rows] * self.num_grid_per_side + wf[cols],
+                hc[rows] * self.num_grid_per_side + wc[cols],
+            ]
+        )
+        weights = torch.stack(
+            [
+                (1 - dh[rows]) * (1 - dw[cols]),
+                (1 - dh[rows]) * dw[cols],
+                dh[rows] * (1 - dw[cols]),
+                dh[rows] * dw[cols],
+            ]
+        ).to(self.pos_embed.weight.dtype)
+        self._sparse_grid_cache[key] = (corners, weights)
+        return corners, weights
+
     def _sparse_pos_embed(
         self,
         positions: torch.Tensor,
         grids: torch.Tensor,
         dtype: torch.dtype,
     ) -> torch.Tensor:
-        frame_ids = positions[:, 0].long()
-        selected = positions[:, 1:].long()
-        patch_grids = grids.index_select(0, frame_ids)
+        positions_cpu = positions.to(device="cpu", dtype=torch.long).numpy()
+        grids_cpu = grids.to(device="cpu", dtype=torch.long).numpy()
+        patch_grids = grids_cpu[positions_cpu[:, 0]]
         output = torch.empty(
             positions.shape[0], self.hidden_size, device=self.device, dtype=dtype
         )
-        for grid in torch.unique(patch_grids, dim=0):
-            grid_h, grid_w = (int(value) for value in grid.tolist())
-            mask = (patch_grids == grid).all(dim=-1)
-            indices = mask.nonzero(as_tuple=False).flatten()
-            coords = selected.index_select(0, indices)
-            h = torch.linspace(
-                0, self.num_grid_per_side - 1, grid_h, device=self.device
+        unique_grids = np.unique(patch_grids, axis=0)
+        for grid in unique_grids:
+            grid_h, grid_w = (int(value) for value in grid)
+            indices = np.flatnonzero((patch_grids == grid).all(axis=-1))
+            coords = positions_cpu[indices, 1:]
+            flat = async_tensor_h2d(
+                coords[:, 0] * grid_w + coords[:, 1], self.device
             )
-            w = torch.linspace(
-                0, self.num_grid_per_side - 1, grid_w, device=self.device
+            corners, weights = self._grid_interpolation(grid_h, grid_w)
+            embedded = (
+                (
+                    self.pos_embed(corners.index_select(1, flat))
+                    * weights.index_select(1, flat)[..., None]
+                )
+                .sum(0)
+                .to(dtype)
             )
-            hf, wf = h.floor().long(), w.floor().long()
-            hc = (hf + 1).clamp(max=self.num_grid_per_side - 1)
-            wc = (wf + 1).clamp(max=self.num_grid_per_side - 1)
-            dh, dw = h - hf, w - wf
-            rows, cols = coords[:, 0], coords[:, 1]
-            corners = torch.stack(
-                [
-                    hf[rows] * self.num_grid_per_side + wf[cols],
-                    hf[rows] * self.num_grid_per_side + wc[cols],
-                    hc[rows] * self.num_grid_per_side + wf[cols],
-                    hc[rows] * self.num_grid_per_side + wc[cols],
-                ]
-            )
-            weights = torch.stack(
-                [
-                    (1 - dh[rows]) * (1 - dw[cols]),
-                    (1 - dh[rows]) * dw[cols],
-                    dh[rows] * (1 - dw[cols]),
-                    dh[rows] * dw[cols],
-                ]
-            ).to(self.pos_embed.weight.dtype)
-            embedded = (self.pos_embed(corners) * weights[..., None]).sum(0)
-            output.index_copy_(0, indices, embedded.to(dtype))
+            if len(unique_grids) == 1:
+                return embedded
+            output.index_copy_(0, async_tensor_h2d(indices, self.device), embedded)
         return output
 
     def forward_sparse(
@@ -319,9 +347,9 @@ class AeroRealtimeSparseVisionTransformer(Qwen3_VisionTransformer):
         source_grid_hw: torch.Tensor,
     ) -> torch.Tensor:
         patches = patches.to(device=self.device, dtype=self.dtype, non_blocking=True)
-        positions = positions.to(device=self.device, dtype=torch.long)
-        frame_patch_counts = frame_patch_counts.to(dtype=torch.long)
-        source_grid_hw = source_grid_hw.to(device=self.device, dtype=torch.long)
+        positions = positions.to(device="cpu", dtype=torch.long)
+        frame_patch_counts = frame_patch_counts.to(device="cpu", dtype=torch.long)
+        source_grid_hw = source_grid_hw.to(device="cpu", dtype=torch.long)
         if patches.ndim == 5:
             patches = patches.reshape(patches.shape[0], -1)
         hidden = self.patch_embed(patches)
@@ -329,12 +357,12 @@ class AeroRealtimeSparseVisionTransformer(Qwen3_VisionTransformer):
             positions, source_grid_hw, hidden.dtype
         )
 
-        selected = positions[:, 1:]
+        selected = async_tensor_h2d(positions[:, 1:].contiguous(), self.device)
         max_grid = int(source_grid_hw.max().item())
         cos, sin = self.rotary_pos_emb.get_cos_sin(max_grid)
         rotary_cos = cos[selected].flatten(1)
         rotary_sin = sin[selected].flatten(1)
-        counts = frame_patch_counts.cpu().numpy().astype(np.int32)
+        counts = frame_patch_counts.numpy().astype(np.int32)
         cu = np.concatenate([np.zeros(1, dtype=np.int32), counts.cumsum()])
         device = self.device
         cu_seqlens = MMEncoderAttention.maybe_recompute_cu_seqlens(
@@ -378,6 +406,7 @@ class AeroRealtimeStreamForConditionalGeneration(
     AeroRealtimeForConditionalGeneration
 ):
     supports_incremental_mrope = True
+    supports_mm_encoder_reordering = True
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         nn.Module.__init__(self)
@@ -385,6 +414,7 @@ class AeroRealtimeStreamForConditionalGeneration(
         self.config = config
         self.model_config = vllm_config.model_config
         self.multimodal_config = vllm_config.model_config.multimodal_config
+        self.supports_mm_encoder_reordering = vllm_config.lora_config is None
         self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
         self._init_video_pruning(self.multimodal_config)
         with self._mark_tower_model(vllm_config, {"image", "video"}):
@@ -569,24 +599,26 @@ class AeroRealtimeStreamForConditionalGeneration(
         patch_sizes = video_input.get("video_num_patches")
         frame_sizes = video_input.get("video_num_frames")
         if isinstance(patches, (list, tuple)):
-            results = []
-            for patch, pos, count, grid in zip(
-                patches, positions, frame_counts, grids
+            patch_sizes = [patch.shape[0] for patch in patches]
+            frame_sizes = [count.numel() for count in frame_counts]
+            patches = torch.cat(patches)
+            positions = torch.cat(positions)
+            frame_counts = torch.cat(frame_counts)
+            grids = torch.cat(grids)
+        if frame_sizes is not None and len(frame_sizes) > 1:
+            assert patch_sizes is not None
+            position_parts = []
+            frame_offset = 0
+            for pos, size in zip(
+                positions.split([int(value) for value in patch_sizes]),
+                frame_sizes,
+                strict=True,
             ):
-                results.append(self.visual.forward_sparse(patch, pos, count, grid))
-            return tuple(results)
-        if patch_sizes is not None and len(patch_sizes) > 1:
-            assert frame_sizes is not None
-            patch_splits = patches.split([int(value) for value in patch_sizes])
-            position_splits = positions.split([int(value) for value in patch_sizes])
-            frame_splits = frame_counts.split([int(value) for value in frame_sizes])
-            grid_splits = grids.split([int(value) for value in frame_sizes])
-            return tuple(
-                self.visual.forward_sparse(patch, pos, count, grid)
-                for patch, pos, count, grid in zip(
-                    patch_splits, position_splits, frame_splits, grid_splits, strict=True
-                )
-            )
+                pos = pos.clone()
+                pos[:, 0] += frame_offset
+                position_parts.append(pos)
+                frame_offset += int(size)
+            positions = torch.cat(position_parts)
         output = self.visual.forward_sparse(patches, positions, frame_counts, grids)
         if patch_sizes is None:
             return (output,)

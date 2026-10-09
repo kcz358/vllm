@@ -1040,10 +1040,10 @@ class AeroRealtimeForConditionalGeneration(
         positions = mask.nonzero(as_tuple=False).flatten().tolist()
         if not positions:
             return
+        token_ids = input_ids[positions].tolist()
         start = prev = positions[0]
-        prev_token_id = int(input_ids[prev].item())
-        for pos in positions[1:]:
-            token_id = int(input_ids[pos].item())
+        prev_token_id = token_ids[0]
+        for pos, token_id in zip(positions[1:], token_ids[1:]):
             if pos == prev + 1 and token_id == prev_token_id:
                 prev = pos
                 continue
@@ -1114,11 +1114,20 @@ class AeroRealtimeForConditionalGeneration(
         audio_mask = is_multimodal & (input_ids == self.config.audio_token_id)
         mm_mask = image_mask | video_mask | audio_mask
 
-        modality_counts = [
-            (self.config.image_token_id, int(image_mask.sum().item())),
-            (self.config.video_token_id, int(video_mask.sum().item())),
-            (self.config.audio_token_id, int(audio_mask.sum().item())),
-        ]
+        counts = torch.stack(
+            [image_mask.sum(), video_mask.sum(), audio_mask.sum()]
+        ).tolist()
+        modality_counts = list(
+            zip(
+                [
+                    self.config.image_token_id,
+                    self.config.video_token_id,
+                    self.config.audio_token_id,
+                ],
+                counts,
+            )
+        )
+        input_ids_cpu = input_ids.cpu()
         modality_embeddings = self._split_embeddings_by_count(
             multimodal_embeddings,
             [(token_id, count) for token_id, count in modality_counts if count],
@@ -1132,9 +1141,9 @@ class AeroRealtimeForConditionalGeneration(
 
         runs: list[tuple[int, int, int, torch.Tensor]] = []
         vision_embeddings: list[torch.Tensor] = []
-        for start, end in self._iter_multimodal_token_runs(input_ids, mm_mask):
+        for start, end in self._iter_multimodal_token_runs(input_ids_cpu, mm_mask):
             run_len = end - start
-            token_id = int(input_ids[start].item())
+            token_id = int(input_ids_cpu[start])
             modality_offset = modality_offsets[token_id]
             run_embeds = modality_embeddings[token_id][
                 modality_offset : modality_offset + run_len
