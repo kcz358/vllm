@@ -19,9 +19,6 @@ _CLASS_TO_MODULE: dict[str, str] = {
         "vllm.transformers_utils.configs.aero_realtime"
     ),
     "AeroRealtimeConfig": "vllm.transformers_utils.configs.aero_realtime",
-    "AeroRealtimeCodecConfig": (
-        "vllm.transformers_utils.configs.aero_realtime"
-    ),
     "AeroRealtimeStreamConfig": (
         "vllm.transformers_utils.configs.aero_realtime"
     ),
@@ -118,7 +115,6 @@ _CLASS_TO_MODULE: dict[str, str] = {
 
 __all__ = [
     "AeroRealtimeConfig",
-    "AeroRealtimeCodecConfig",
     "AeroRealtimeStreamConfig",
     "AeroRealtimeAudioEncoderConfig",
     "AfmoeConfig",

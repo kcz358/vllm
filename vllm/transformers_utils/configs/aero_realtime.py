@@ -240,26 +240,7 @@ class AeroRealtimeConfig(PretrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
-class AeroRealtimeCodecConfig(AeroRealtimeConfig):
-    model_type = "aero_realtime_codec"
-
-    def __init__(
-        self,
-        *args,
-        codec_patch_size: int = 16,
-        codec_block_size: int = 2,
-        codec_temporal_patch_size: int = 2,
-        require_explicit_position_ids: bool = True,
-        **kwargs,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        self.codec_patch_size = int(codec_patch_size)
-        self.codec_block_size = int(codec_block_size)
-        self.codec_temporal_patch_size = int(codec_temporal_patch_size)
-        self.require_explicit_position_ids = bool(require_explicit_position_ids)
-
-
-class AeroRealtimeStreamConfig(AeroRealtimeCodecConfig):
+class AeroRealtimeStreamConfig(AeroRealtimeConfig):
     model_type = "aero_realtime_stream"
 
     def __init__(
@@ -268,12 +249,20 @@ class AeroRealtimeStreamConfig(AeroRealtimeCodecConfig):
         rt_13hz_token_index: int | None = None,
         rt_25hz_token_index: int | None = None,
         rt_fill_token_index: int | None = None,
+        codec_patch_size: int = 16,
+        codec_block_size: int = 2,
+        codec_temporal_patch_size: int = 2,
+        require_explicit_position_ids: bool = True,
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
         self.rt_13hz_token_index = rt_13hz_token_index
         self.rt_25hz_token_index = rt_25hz_token_index
         self.rt_fill_token_index = rt_fill_token_index
+        self.codec_patch_size = int(codec_patch_size)
+        self.codec_block_size = int(codec_block_size)
+        self.codec_temporal_patch_size = int(codec_temporal_patch_size)
+        self.require_explicit_position_ids = bool(require_explicit_position_ids)
 
 
 AutoConfig.register(
@@ -287,11 +276,6 @@ AutoConfig.register(
     exist_ok=True,
 )
 AutoConfig.register(
-    AeroRealtimeCodecConfig.model_type,
-    AeroRealtimeCodecConfig,
-    exist_ok=True,
-)
-AutoConfig.register(
     AeroRealtimeStreamConfig.model_type,
     AeroRealtimeStreamConfig,
     exist_ok=True,
@@ -300,7 +284,6 @@ AutoConfig.register(
 
 __all__ = [
     "AeroRealtimeAudioEncoderConfig",
-    "AeroRealtimeCodecConfig",
     "AeroRealtimeConfig",
     "AeroRealtimeStreamConfig",
 ]
