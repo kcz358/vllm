@@ -269,6 +269,7 @@ async def run_stream(args: argparse.Namespace) -> None:
         AsyncEngineArgs(
             model=args.model,
             enforce_eager=True,
+            async_scheduling=False,
             max_model_len=args.max_model_len,
             max_num_seqs=len(samples),
             gpu_memory_utilization=args.gpu_memory_utilization,
@@ -300,14 +301,16 @@ async def run_stream(args: argparse.Namespace) -> None:
         output_kind=RequestOutputKind.DELTA,
         skip_clone=True,
     )
-    body_params = SamplingParams(
-        temperature=args.temperature,
-        top_k=args.top_k,
-        top_p=args.top_p,
-        max_tokens=1,
-        output_kind=RequestOutputKind.DELTA,
-        skip_clone=True,
-    )
+    def body_params(max_tokens: int) -> SamplingParams:
+        return SamplingParams(
+            temperature=args.temperature,
+            top_k=args.top_k,
+            top_p=args.top_p,
+            max_tokens=max_tokens,
+            output_kind=RequestOutputKind.DELTA,
+            skip_clone=True,
+        )
+
     rates = {
         config.rt_13hz_token_index: 13,
         config.rt_25hz_token_index: 25,
@@ -413,19 +416,14 @@ async def run_stream(args: argparse.Namespace) -> None:
             rate = rates.get(decision[0])
             if rate is not None:
                 body: list[int] = []
-                previous = decision
-                for _ in range(rate):
-                    yield StreamingInput(
-                        prompt=TokensPrompt(prompt_token_ids=previous),
-                        sampling_params=body_params,
-                    )
-                    generated = await sample.feedback.get()
-                    if len(generated) != 1:
-                        raise RuntimeError(f"Expected one body token, got {generated}")
-                    if generated[0] == tokenizer.eos_token_id:
-                        break
-                    body.extend(generated)
-                    previous = generated
+                yield StreamingInput(
+                    prompt=TokensPrompt(prompt_token_ids=decision),
+                    sampling_params=body_params(max_tokens=rate),
+                )
+                generated = await sample.feedback.get()
+                if tokenizer.eos_token_id in generated:
+                    generated = generated[: generated.index(tokenizer.eos_token_id)]
+                body.extend(generated[:rate])
                 window_tokens += body
                 window_tokens += [config.rt_fill_token_index] * (rate - len(body))
                 window_tokens.append(tokenizer.eos_token_id)

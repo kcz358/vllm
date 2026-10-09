@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
 from typing import cast
 
 import torch
@@ -58,6 +59,7 @@ class RopeState:
 
         # Delta is non-zero for M-RoPE, always 0 for XD-RoPE.
         self.prefill_delta = UvaBackedTensor(max_num_reqs, dtype=torch.int32)
+        self.prefill_lengths = [0] * max_num_reqs
 
     def init_prefill_positions(
         self,
@@ -81,6 +83,39 @@ class RopeState:
         for i in range(self.num_dims):
             pos = prefill_positions[i].tolist()
             self.prefill_positions.stage_write(self.num_dims * req_idx + i, 0, pos)
+        self.prefill_lengths[req_idx] = len(prefill_token_ids)
+
+    def append_prefill_positions(
+        self,
+        req_idx: int,
+        model: nn.Module,
+        token_ids: list[int],
+        mm_features: list,
+        start: int,
+    ) -> None:
+        assert self.has_delta and getattr(model, "supports_incremental_mrope", False)
+        assert self.prefill_lengths[req_idx] == start
+        assert all(feature.mm_position.offset >= start for feature in mm_features)
+        local_features = [
+            replace(
+                feature,
+                mm_position=replace(
+                    feature.mm_position, offset=feature.mm_position.offset - start
+                ),
+            )
+            for feature in mm_features
+        ]
+        positions, delta = cast(SupportsMRoPE, model).get_mrope_input_positions(
+            token_ids, local_features
+        )
+        previous_delta = int(self.prefill_delta.np[req_idx])
+        positions = positions + start + previous_delta
+        for i in range(self.num_dims):
+            self.prefill_positions.stage_write(
+                self.num_dims * req_idx + i, start, positions[i].tolist()
+            )
+        self.prefill_delta.np[req_idx] = previous_delta + delta
+        self.prefill_lengths[req_idx] = start + len(token_ids)
 
     def apply_staged_writes(self) -> None:
         self.prefill_positions.apply_write()

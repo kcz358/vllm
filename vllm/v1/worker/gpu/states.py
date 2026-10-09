@@ -95,21 +95,27 @@ class RequestState:
         all_token_ids: list[int],
         num_computed_tokens: int,
         max_tokens: int,
+        prefill_start: int = 0,
     ) -> None:
-        assert len(self.free_indices) > 0, "No free indices"
-        req_idx = self.free_indices.pop()
-        self.req_id_to_index[req_id] = req_idx
-        self.index_to_req_id[req_idx] = req_id
+        if prefill_start:
+            req_idx = self.req_id_to_index[req_id]
+            assert self.prefill_len.np[req_idx] == prefill_start
+            assert num_computed_tokens >= prefill_start
+        else:
+            assert len(self.free_indices) > 0, "No free indices"
+            req_idx = self.free_indices.pop()
+            self.req_id_to_index[req_id] = req_idx
+            self.index_to_req_id[req_idx] = req_id
 
         self.max_seq_len[req_idx] = prompt_len + max_tokens
         self.prompt_len.np[req_idx] = prompt_len
-        prefill_len = len(all_token_ids)
+        prefill_len = prefill_start + len(all_token_ids)
         assert prefill_len >= prompt_len, (
             f"prefill_len {prefill_len} < prompt_len {prompt_len}"
         )
         self.prefill_len.np[req_idx] = prefill_len
         self.total_len.stage_write_elem(req_idx, prefill_len)
-        self.all_token_ids.stage_write(req_idx, 0, all_token_ids)
+        self.all_token_ids.stage_write(req_idx, prefill_start, all_token_ids)
         self.num_computed_prefill_tokens[req_idx] = num_computed_tokens
         self.num_computed_tokens_np[req_idx] = num_computed_tokens
         self.num_computed_tokens.stage_write_elem(req_idx, num_computed_tokens)

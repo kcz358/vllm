@@ -180,6 +180,8 @@ class Request:
 
         self.spec_token_ids: list[int] = []
         self.num_computed_tokens = 0
+        self.worker_prefill_len = 0
+        self.worker_mm_count = 0
         self.cache_salt: str | None = cache_salt
 
         # Multi-modal related

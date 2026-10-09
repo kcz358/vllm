@@ -69,12 +69,22 @@ class DefaultModelState(ModelState):
             mm_features = [
                 f for f in new_req_data.mm_features if f.modality != "prompt_embeds"
             ]
-            self.rope_state.init_prefill_positions(
-                req_index,
-                self.model,
-                new_req_data.prefill_token_ids,
-                mm_features=mm_features,
-            )
+            if new_req_data.prefill_start:
+                assert self.mm_pruner is None
+                self.rope_state.append_prefill_positions(
+                    req_index,
+                    self.model,
+                    new_req_data.prefill_token_ids,
+                    mm_features,
+                    new_req_data.prefill_start,
+                )
+            else:
+                self.rope_state.init_prefill_positions(
+                    req_index,
+                    self.model,
+                    new_req_data.prefill_token_ids,
+                    mm_features=mm_features,
+                )
         if self.prompt_embeds_state is not None:
             self.prompt_embeds_state.add_request(req_index, new_req_data)
 

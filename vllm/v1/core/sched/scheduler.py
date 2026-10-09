@@ -307,6 +307,22 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        mm_config = vllm_config.model_config.multimodal_config
+        self.use_incremental_mrope = (
+            getattr(
+                vllm_config.model_config._model_info,
+                "supports_incremental_mrope",
+                False,
+            )
+            and not self.scheduler_config.async_scheduling
+            and not self.use_pp
+            and self.connector is None
+            and self.ec_connector is None
+            and vllm_config.speculative_config is None
+            and not vllm_config.model_config.enable_prompt_embeds
+            and mm_config is not None
+            and not mm_config.is_multimodal_pruning_enabled()
+        )
         # Scheduler iteration counter. Drives the V2+PP+async decode-throttle
         # cadence (`next_decode_eligible_step`).
         self.current_step = 0
@@ -1243,12 +1259,9 @@ class Scheduler(SchedulerInterface):
             scheduled_new_reqs.extend(scheduled_resumed_reqs)
             scheduled_resumed_reqs.clear()
             new_reqs_data = [
-                NewRequestData.from_request(
+                self._make_new_request_data(
                     req,
                     req_to_new_blocks[req.request_id].get_block_ids(),
-                    req._all_token_ids,
-                    uses_mrope=self.model_uses_mrope,
-                    uses_xdrope=self.model_uses_xdrope,
                 )
                 for req in scheduled_new_reqs
             ]
@@ -1402,6 +1415,27 @@ class Scheduler(SchedulerInterface):
 
         return new_block_ids_to_zero or None
 
+    def _make_new_request_data(
+        self, request: Request, block_ids: tuple[list[int], ...]
+    ) -> NewRequestData:
+        incremental = (
+            self.use_incremental_mrope
+            and request.resumable
+            and 0 < request.worker_prefill_len <= request.num_computed_tokens
+        )
+        data = NewRequestData.from_request(
+            request,
+            block_ids,
+            request._all_token_ids,
+            uses_mrope=self.model_uses_mrope,
+            uses_xdrope=self.model_uses_xdrope,
+            prefill_start=request.worker_prefill_len if incremental else 0,
+            mm_start=request.worker_mm_count if incremental else 0,
+        )
+        request.worker_prefill_len = request.num_tokens
+        request.worker_mm_count = len(request.mm_features)
+        return data
+
     def _preempt_request(
         self, request: Request, timestamp: float, drop_stale_output: bool = False
     ) -> None:
@@ -1423,6 +1457,8 @@ class Scheduler(SchedulerInterface):
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
+        request.worker_prefill_len = 0
+        request.worker_mm_count = 0
         if request.spec_token_ids:
             request.spec_token_ids = []
         # Async scheduling: mark all in-flight output as stale. Its tokens are
@@ -1531,6 +1567,7 @@ class Scheduler(SchedulerInterface):
         session.num_prompt_tokens = len(session.prompt_token_ids)
         session.arrival_time = update.arrival_time
         session.sampling_params = update.sampling_params
+        session.max_tokens = update.max_tokens
         if session.status == RequestStatus.WAITING_FOR_STREAMING_REQ:
             self.num_waiting_for_streaming_input -= 1
         session.status = RequestStatus.WAITING

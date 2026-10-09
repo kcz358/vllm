@@ -160,6 +160,8 @@ class ChunkedQwen2AudioEncoder(Qwen2AudioEncoder):
 class AeroRealtimeStreamForConditionalGeneration(
     AeroRealtimeCodecForConditionalGeneration
 ):
+    supports_incremental_mrope = True
+
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         nn.Module.__init__(self)
         config: AeroRealtimeStreamConfig = vllm_config.model_config.hf_config

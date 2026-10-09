@@ -861,6 +861,7 @@ class _ModelInfo:
     supports_transcription_only: bool
     supported_video_pruning_methods: tuple[str, ...]
     supports_mm_device_do_normalize: bool
+    supports_incremental_mrope: bool = False
 
     @staticmethod
     def from_model_cls(model: type[nn.Module]) -> "_ModelInfo":
@@ -896,6 +897,9 @@ class _ModelInfo:
             ),
             supports_mm_device_do_normalize=getattr(
                 model, "supports_mm_device_do_normalize", False
+            ),
+            supports_incremental_mrope=getattr(
+                model, "supports_incremental_mrope", False
             ),
         )
 

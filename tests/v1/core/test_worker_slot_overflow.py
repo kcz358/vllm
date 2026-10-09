@@ -24,7 +24,7 @@ from vllm.v1.outputs import ModelRunnerOutput
 from vllm.v1.request import RequestStatus
 
 from .test_scheduler import create_scheduler_with_priority
-from .utils import create_requests, create_scheduler
+from .utils import EOS_TOKEN_ID, create_requests, create_scheduler
 
 pytestmark = pytest.mark.cpu_test
 
@@ -70,6 +70,57 @@ def _model_runner_output(req_ids: list[str], sampled: list[list[int]]):
         prompt_logprobs_dict={},
         pooler_output=[],
     )
+
+
+@pytest.mark.parametrize("incremental", [False, True])
+def test_streaming_tail_survives_body_eos_and_preemption(incremental):
+    scheduler = create_scheduler(max_num_seqs=1, use_v2_model_runner=True)
+    scheduler.use_incremental_mrope = incremental
+
+    def chunk(tokens, max_tokens):
+        (request,) = create_requests(
+            num_requests=1,
+            num_tokens=len(tokens),
+            req_ids=["session"],
+            max_tokens=max_tokens,
+        )
+        request.prompt_token_ids[:] = tokens
+        request._all_token_ids[:] = tokens
+        request.resumable = True
+        return request
+
+    session = chunk([1, 2, 3, 4], 1)
+    scheduler.add_request(session)
+    first = scheduler.schedule()
+    assert first.scheduled_new_reqs[0].prefill_start == 0
+    scheduler.update_from_output(first, _model_runner_output(["session"], [[5]]))
+
+    scheduler.add_request(chunk([5], 25))
+    body = scheduler.schedule()
+    assert session.max_tokens == 25
+    assert body.scheduled_new_reqs[0].prefill_start == (4 if incremental else 0)
+    scheduler.update_from_output(body, _model_runner_output(["session"], [[42]]))
+    eos = scheduler.schedule()
+    scheduler.update_from_output(
+        eos, _model_runner_output(["session"], [[EOS_TOKEN_ID]])
+    )
+
+    scheduler.add_request(chunk([6, 6, EOS_TOKEN_ID, 7], 1))
+    continuation = scheduler.schedule()
+    data = continuation.scheduled_new_reqs[0]
+    expected = [1, 2, 3, 4, 5, 42, 6, 6, EOS_TOKEN_ID, 7]
+    assert session.prompt_token_ids == expected
+    assert session.max_tokens == 1
+    assert data.prompt_len == len(expected)
+    assert data.prefill_token_ids == (expected[5:] if incremental else expected)
+    assert data.prefill_start == (5 if incremental else 0)
+
+    scheduler.update_from_output(continuation, _model_runner_output(["session"], [[]]))
+    scheduler._preempt_request(session, 0.0)
+    scheduler.running.remove(session)
+    resumed = scheduler.schedule().scheduled_new_reqs[0]
+    assert resumed.prefill_start == 0
+    assert resumed.prefill_token_ids == expected
 
 
 def test_streaming_pause_does_not_over_admit_worker_slot():

@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+from dataclasses import replace
+
 import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec
@@ -9,6 +11,7 @@ class EncoderCache:
     def __init__(self):
         # req_id -> MM features
         self.mm_features: dict[str, list[MultiModalFeatureSpec]] = {}
+        self.num_processed_features: dict[str, int] = {}
         # MM hash -> encoder outputs
         self.encoder_outputs: dict[str, torch.Tensor] = {}
 
@@ -18,10 +21,32 @@ class EncoderCache:
     def add_request(
         self, req_id: str, mm_features: list[MultiModalFeatureSpec]
     ) -> None:
-        self.mm_features[req_id] = mm_features
+        self.mm_features[req_id] = list(mm_features)
+        self.num_processed_features[req_id] = 0
+
+    def append_request(
+        self,
+        req_id: str,
+        mm_features: list[MultiModalFeatureSpec],
+        num_computed_tokens: int,
+    ) -> None:
+        features = self.mm_features[req_id]
+        index = self.num_processed_features[req_id]
+        while index < len(features):
+            feature = features[index]
+            if (
+                feature.mm_position.offset + feature.mm_position.length
+                > num_computed_tokens
+            ):
+                break
+            features[index] = replace(feature, data=None)
+            index += 1
+        self.num_processed_features[req_id] = index
+        features.extend(mm_features)
 
     def remove_request(self, req_id: str) -> None:
         self.mm_features.pop(req_id, None)
+        self.num_processed_features.pop(req_id, None)
 
     def reset_mm_cache(self) -> None:
         """

@@ -47,6 +47,8 @@ class NewRequestData:
 
     # Only used for v2 model runner.
     prefill_token_ids: list[int] | None = None
+    # Nonzero means token IDs and MM features contain only the continuation tail.
+    prefill_start: int = 0
 
     @classmethod
     def from_request(
@@ -56,12 +58,14 @@ class NewRequestData:
         prefill_token_ids: list[int] | None = None,
         uses_mrope: bool = False,
         uses_xdrope: bool = False,
+        prefill_start: int = 0,
+        mm_start: int = 0,
     ) -> "NewRequestData":
         return cls(
             req_id=request.request_id,
-            prompt_token_ids=request.prompt_token_ids,
+            prompt_token_ids=None if prefill_start else request.prompt_token_ids,
             mm_features=strip_covered_mm_data(
-                request.mm_features,
+                request.mm_features[mm_start:] if mm_start else request.mm_features,
                 request.num_computed_tokens,
                 uses_mrope=uses_mrope,
                 uses_xdrope=uses_xdrope,
@@ -73,11 +77,19 @@ class NewRequestData:
             lora_request=request.lora_request,
             prompt_embeds=request.prompt_embeds,
             prompt_is_token_ids=request.prompt_is_token_ids,
-            prefill_token_ids=prefill_token_ids,
+            prefill_token_ids=(
+                prefill_token_ids[prefill_start:]
+                if prefill_start and prefill_token_ids is not None
+                else prefill_token_ids
+            ),
+            prefill_start=prefill_start,
         )
 
     @property
     def prompt_len(self) -> int:
+        if self.prefill_start:
+            assert self.prefill_token_ids is not None
+            return self.prefill_start + len(self.prefill_token_ids)
         if self.prompt_token_ids is not None:
             return len(self.prompt_token_ids)
         if self.prompt_embeds is not None:
@@ -93,6 +105,7 @@ class NewRequestData:
             f"req_id={self.req_id},"
             f"prompt_token_ids={self.prompt_token_ids},"
             f"prefill_token_ids={self.prefill_token_ids},"
+            f"prefill_start={self.prefill_start},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
             f"block_ids={self.block_ids},"
@@ -118,6 +131,7 @@ class NewRequestData:
             f"req_id={self.req_id},"
             f"prompt_token_ids_len={prompt_token_ids_len},"
             f"prefill_token_ids_len={prefill_token_ids_len},"
+            f"prefill_start={self.prefill_start},"
             f"mm_features={self.mm_features},"
             f"sampling_params={self.sampling_params},"
             f"block_ids={self.block_ids},"

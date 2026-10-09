@@ -1014,10 +1014,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             assert new_req_data.prefill_token_ids is not None
             req_id = new_req_data.req_id
 
-            # Streaming input update: request already exists from a prior
-            # chunk. Remove old state so it can be cleanly re-added below
-            # with the updated prompt_token_ids and mm_features.
-            self._remove_request(req_id)
+            if not new_req_data.prefill_start:
+                self._remove_request(req_id)
 
             prompt_len = new_req_data.prompt_len
             sampling_params = new_req_data.sampling_params
@@ -1027,6 +1025,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 all_token_ids=new_req_data.prefill_token_ids,
                 num_computed_tokens=new_req_data.num_computed_tokens,
                 max_tokens=sampling_params.max_tokens if sampling_params else 1,  # type: ignore[arg-type]
+                prefill_start=new_req_data.prefill_start,
             )
             req_index = self.req_states.req_id_to_index[req_id]
             if self.adaptive_verification is not None:
@@ -1043,7 +1042,14 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 )
 
             if self.encoder_cache is not None:
-                self.encoder_cache.add_request(req_id, new_req_data.mm_features)
+                if new_req_data.prefill_start:
+                    self.encoder_cache.append_request(
+                        req_id,
+                        new_req_data.mm_features,
+                        new_req_data.num_computed_tokens,
+                    )
+                else:
+                    self.encoder_cache.add_request(req_id, new_req_data.mm_features)
 
             self.model_state.add_request(req_index, new_req_data)
             self.block_tables.append_block_ids(
