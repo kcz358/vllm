@@ -2,13 +2,15 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """AeroRealtime model and audio-encoder configs.
 
-Mirrors ``lmms_engine.models.aero_realtime.configuration_aero_realtime``:
-text + vision backbone fixed to Qwen3-VL, with the audio tower described by
-``AeroRealtimeAudioEncoderConfig``.
+Qwen3-VL backbones, with Qwen3.5 additionally supported for codec stream models.
 """
 
 from transformers import CONFIG_MAPPING, PretrainedConfig
 from transformers.models.auto import AutoConfig
+from transformers.models.qwen3_5.configuration_qwen3_5 import (
+    Qwen3_5TextConfig,
+    Qwen3_5VisionConfig,
+)
 from transformers.models.qwen3_vl.configuration_qwen3_vl import (
     Qwen3VLTextConfig,
     Qwen3VLVisionConfig,
@@ -116,7 +118,7 @@ class AeroRealtimeAudioEncoderConfig(PretrainedConfig):
 class AeroRealtimeConfig(PretrainedConfig):
     """AeroRealtime top-level config.
 
-    Text + vision backbones are fixed to Qwen3-VL. Audio defaults to the
+    Text + vision use Qwen3-VL or, for stream models, Qwen3.5. Audio defaults to the
     Aero realtime audio encoder defined above. ``downsample_factor`` is
     propagated into ``audio_config.block_pool_size`` so the vllm audio
     attention layers can size their per-LM-slot block correctly.
@@ -153,12 +155,15 @@ class AeroRealtimeConfig(PretrainedConfig):
         tie_word_embeddings: bool = False,
         **kwargs,
     ) -> None:
-        # Accept the field for forward-compat with multi-backbone ckpts,
-        # but the text/vision class is currently fixed to Qwen3-VL.
-        if backbone_family != "qwen3_vl":
+        if backbone_family == "qwen3_vl":
+            text_config_cls = Qwen3VLTextConfig
+            vision_config_cls = Qwen3VLVisionConfig
+        elif backbone_family == "qwen3_5" and self.model_type == "aero_realtime_stream":
+            text_config_cls = Qwen3_5TextConfig
+            vision_config_cls = Qwen3_5VisionConfig
+        else:
             raise ValueError(
-                f"AeroRealtimeConfig currently only supports "
-                f"backbone_family='qwen3_vl', got {backbone_family!r}"
+                f"Unsupported backbone_family={backbone_family!r} for {self.model_type}"
             )
         self.backbone_family = backbone_family
 
@@ -186,18 +191,17 @@ class AeroRealtimeConfig(PretrainedConfig):
         self.audio_start_token_id = audio_start_token_index
         self.audio_end_token_id = audio_end_token_index
 
-        # --- text (Qwen3-VL fixed) ---
         if isinstance(text_config, dict):
-            mt = text_config.get("model_type", "qwen3_vl_text")
-            if mt not in ("qwen3_vl_text", "qwen3_vl"):
+            mt = text_config.get("model_type", text_config_cls.model_type)
+            if mt not in (text_config_cls.model_type, backbone_family):
                 raise ValueError(
-                    f"text_config.model_type={mt!r} does not match qwen3_vl"
+                    f"text_config.model_type={mt!r} does not match {backbone_family}"
                 )
             text_kwargs = dict(text_config)
             text_kwargs.pop("model_type", None)
-            text_config = Qwen3VLTextConfig(**text_kwargs)
+            text_config = text_config_cls(**text_kwargs)
         elif text_config is None:
-            text_config = Qwen3VLTextConfig()
+            text_config = text_config_cls()
         self.text_config = text_config
 
         # --- audio (Aero realtime audio encoder) ---
@@ -212,18 +216,17 @@ class AeroRealtimeConfig(PretrainedConfig):
             audio_config = AeroRealtimeAudioEncoderConfig()
         self.audio_config = audio_config
 
-        # --- vision (Qwen3-VL fixed) ---
         if isinstance(vision_config, dict):
-            mt = vision_config.get("model_type", "qwen3_vl_vision")
-            if mt not in ("qwen3_vl_vision", "qwen3_vl"):
+            mt = vision_config.get("model_type", vision_config_cls.model_type)
+            if mt not in (vision_config_cls.model_type, backbone_family):
                 raise ValueError(
-                    f"vision_config.model_type={mt!r} does not match qwen3_vl"
+                    f"vision_config.model_type={mt!r} does not match {backbone_family}"
                 )
             vision_kwargs = dict(vision_config)
             vision_kwargs.pop("model_type", None)
-            vision_config = Qwen3VLVisionConfig(**vision_kwargs)
+            vision_config = vision_config_cls(**vision_kwargs)
         elif vision_config is None:
-            vision_config = Qwen3VLVisionConfig()
+            vision_config = vision_config_cls()
         self.vision_config = vision_config
 
         # Top-level convenience aliases.
@@ -246,6 +249,7 @@ class AeroRealtimeStreamConfig(AeroRealtimeConfig):
     def __init__(
         self,
         *args,
+        enable_audio: bool = True,
         rt_13hz_token_index: int | None = None,
         rt_25hz_token_index: int | None = None,
         rt_fill_token_index: int | None = None,
@@ -256,6 +260,14 @@ class AeroRealtimeStreamConfig(AeroRealtimeConfig):
         **kwargs,
     ) -> None:
         super().__init__(*args, **kwargs)
+        if self.backbone_family == "qwen3_5":
+            self.architectures = [
+                "AeroRealtimeStreamQwen3_5ForConditionalGeneration"
+                if arch == "AeroRealtimeStreamForConditionalGeneration"
+                else arch
+                for arch in (self.architectures or [])
+            ]
+        self.enable_audio = bool(enable_audio)
         self.rt_13hz_token_index = rt_13hz_token_index
         self.rt_25hz_token_index = rt_25hz_token_index
         self.rt_fill_token_index = rt_fill_token_index

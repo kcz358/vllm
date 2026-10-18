@@ -1,9 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 import numpy as np
@@ -25,13 +26,19 @@ from vllm.model_executor.models.aero_realtime import (
     AeroRealtimeForConditionalGeneration,
     AeroRealtimeMultiModalProcessor,
     AeroRealtimeProcessingInfo,
-    _aero_field_config,
 )
+from vllm.model_executor.models.interfaces import IsHybrid
+from vllm.model_executor.models.module_mapping import MultiModelKeys
+from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
 from vllm.model_executor.models.qwen3_vl import (
-    Qwen3LLMForCausalLM,
     Qwen3_VisionTransformer,
+    Qwen3LLMForCausalLM,
 )
-from vllm.model_executor.models.utils import maybe_prefix
+from vllm.model_executor.models.utils import (
+    AutoWeightsLoader,
+    WeightsMapper,
+    maybe_prefix,
+)
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import MultiModalFieldConfig, MultiModalKwargsItems
 from vllm.multimodal.parse import (
@@ -40,7 +47,9 @@ from vllm.multimodal.parse import (
     MultiModalDataParser,
 )
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
+from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.aero_realtime import AeroRealtimeStreamConfig
+from vllm.transformers_utils.processor import cached_get_processor
 from vllm.transformers_utils.processors.aero_realtime import AeroRealtimeProcessor
 from vllm.utils.cache import LRUCache
 from vllm.utils.torch_utils import async_tensor_h2d
@@ -154,10 +163,20 @@ class AeroRealtimeStreamProcessingInfo(AeroRealtimeProcessingInfo):
     ) -> VoxtralRealtimeFeatureExtractor:
         return self.get_hf_processor(**kwargs).feature_extractor
 
+    def get_supported_mm_limits(self) -> Mapping[str, int | None]:
+        limits = dict(super().get_supported_mm_limits())
+        if not self.get_hf_config().enable_audio:
+            limits.pop("audio")
+        return limits
+
     def get_data_parser(self):
-        feature_extractor = self.get_hf_processor().feature_extractor
+        target_sr = (
+            self.get_feature_extractor().sampling_rate
+            if self.get_hf_config().enable_audio
+            else None
+        )
         parser = AeroRealtimeStreamMultiModalDataParser(
-            target_sr=feature_extractor.sampling_rate,
+            target_sr=target_sr,
             target_channels=1,
         )
         parse_audio = parser._parse_audio_data
@@ -168,7 +187,9 @@ class AeroRealtimeStreamProcessingInfo(AeroRealtimeProcessingInfo):
                     data,
                     modality="audio",
                     required_fields={
-                        "input_features", "audio_attention_mask", "audio_chunks_per_item"
+                        "input_features",
+                        "audio_attention_mask",
+                        "audio_chunks_per_item",
                     },
                     fields_factory=lambda fields: {
                         "input_features": MultiModalFieldConfig.batched("audio"),
@@ -414,6 +435,12 @@ class AeroRealtimeStreamForConditionalGeneration(
         self.config = config
         self.model_config = vllm_config.model_config
         self.multimodal_config = vllm_config.model_config.multimodal_config
+        self.video_processor = cached_get_processor(
+            self.model_config.model,
+            revision=self.model_config.revision,
+            trust_remote_code=self.model_config.trust_remote_code,
+            processor_cls=AeroRealtimeStreamProcessor,
+        ).video_processor
         self.supports_mm_encoder_reordering = vllm_config.lora_config is None
         self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
         self._init_video_pruning(self.multimodal_config)
@@ -428,18 +455,70 @@ class AeroRealtimeStreamForConditionalGeneration(
         self.deepstack_num_level = 0
         self.visual_dim = config.vision_config.out_hidden_size
         self.multiscale_dim = 0
-        with self._mark_tower_model(vllm_config, "audio"):
-            self.audio_tower = ChunkedQwen2AudioEncoder(config.audio_config)
-            self.multi_modal_projector = nn.Linear(
-                config.audio_hidden_size, config.hidden_size
-            )
+        if config.enable_audio:
+            with self._mark_tower_model(vllm_config, "audio"):
+                self.audio_tower = ChunkedQwen2AudioEncoder(config.audio_config)
+                self.multi_modal_projector = nn.Linear(
+                    config.audio_hidden_size, config.hidden_size
+                )
         with self._mark_language_model(vllm_config):
-            self.language_model = Qwen3LLMForCausalLM(
-                vllm_config=vllm_config.with_hf_config(config.text_config),
+            lm_cls = (
+                Qwen3_5ForCausalLM
+                if config.backbone_family == "qwen3_5"
+                else Qwen3LLMForCausalLM
+            )
+            lm_config = (
+                vllm_config
+                if config.backbone_family == "qwen3_5"
+                else vllm_config.with_hf_config(config.text_config)
+            )
+            self.language_model = lm_cls(
+                vllm_config=lm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
+        )
+
+    def forward(
+        self,
+        input_ids: torch.Tensor | None,
+        positions: torch.Tensor,
+        intermediate_tensors: IntermediateTensors | None = None,
+        inputs_embeds: torch.Tensor | None = None,
+        **kwargs: object,
+    ) -> torch.Tensor | IntermediateTensors:
+        if intermediate_tensors is not None:
+            inputs_embeds = None
+        return self.language_model.model(
+            input_ids=input_ids,
+            positions=positions,
+            intermediate_tensors=intermediate_tensors,
+            inputs_embeds=inputs_embeds,
+        )
+
+    def load_weights(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> set[str]:
+        if self.config.enable_audio:
+            return super().load_weights(weights)
+        direct_weights = []
+        other_weights = []
+        for name, weight in weights:
+            if name.startswith("lm_head."):
+                direct_weights.append((f"language_model.{name}", weight))
+            else:
+                other_weights.append((name, weight))
+        loader = AutoWeightsLoader(self)
+        return loader.load_weights(direct_weights) | loader.load_weights(
+            other_weights, mapper=self.hf_to_vllm_mapper
+        )
+
+    def get_mm_mapping(self) -> MultiModelKeys:
+        if self.config.enable_audio:
+            return super().get_mm_mapping()
+        return MultiModelKeys.from_string_field(
+            language_model="language_model", tower_model="visual."
         )
 
     @staticmethod
@@ -619,6 +698,16 @@ class AeroRealtimeStreamForConditionalGeneration(
                 position_parts.append(pos)
                 frame_offset += int(size)
             positions = torch.cat(position_parts)
+        processor = self.video_processor
+        patches = processor.rescale_and_normalize(
+            patches,
+            do_rescale=processor.do_rescale,
+            rescale_factor=processor.rescale_factor,
+            do_normalize=processor.do_normalize,
+            image_mean=processor.image_mean,
+            image_std=processor.image_std,
+        )
+        patches = patches.transpose(1, 2).contiguous()
         output = self.visual.forward_sparse(patches, positions, frame_counts, grids)
         if patch_sizes is None:
             return (output,)
@@ -633,6 +722,8 @@ class AeroRealtimeStreamForConditionalGeneration(
         audio_input,
         **kwargs,
     ) -> tuple[torch.Tensor, ...]:
+        if not self.config.enable_audio:
+            raise ValueError("Audio inputs require enable_audio=True")
         features = audio_input["input_features"]
         if isinstance(features, (list, tuple)):
             features = torch.cat(features)
@@ -658,4 +749,40 @@ class AeroRealtimeStreamForConditionalGeneration(
         return embeddings
 
 
-__all__ = ["AeroRealtimeStreamForConditionalGeneration"]
+@MULTIMODAL_REGISTRY.register_processor(
+    AeroRealtimeStreamMultiModalProcessor,
+    info=AeroRealtimeStreamProcessingInfo,
+    dummy_inputs=AeroRealtimeDummyInputsBuilder,
+)
+class AeroRealtimeStreamQwen3_5ForConditionalGeneration(
+    AeroRealtimeStreamForConditionalGeneration, IsHybrid
+):
+    packed_modules_mapping = (
+        AeroRealtimeStreamForConditionalGeneration.packed_modules_mapping
+        | Qwen3_5ForCausalLM.packed_modules_mapping
+    )
+    hf_to_vllm_mapper = (
+        AeroRealtimeStreamForConditionalGeneration.hf_to_vllm_mapper
+        | WeightsMapper(orig_to_new_prefix={"mtp.": None})
+    )
+
+    @classmethod
+    def get_mamba_state_dtype_from_config(cls, vllm_config: VllmConfig):
+        return Qwen3_5ForCausalLM.get_mamba_state_dtype_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_shape_from_config(cls, vllm_config: VllmConfig):
+        return Qwen3_5ForCausalLM.get_mamba_state_shape_from_config(vllm_config)
+
+    @classmethod
+    def get_mamba_state_copy_func(cls):
+        return Qwen3_5ForCausalLM.get_mamba_state_copy_func()
+
+    def compute_logits_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.language_model.compute_logits_local(hidden_states)
+
+
+__all__ = [
+    "AeroRealtimeStreamForConditionalGeneration",
+    "AeroRealtimeStreamQwen3_5ForConditionalGeneration",
+]

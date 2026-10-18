@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 """Offline batched multi-turn Aero Realtime Stream QA.
 
@@ -24,14 +25,15 @@ import tempfile
 import time
 from dataclasses import dataclass, field
 
+import av
 import numpy as np
 import torch
+from codec_utils import SAMPLE_RATE, load_video_audio, preprocess_codec_video
 
 from vllm import LLM
 from vllm.inputs import TokensPrompt
 from vllm.sampling_params import SamplingParams
-
-from codec_utils import SAMPLE_RATE, load_video_audio, preprocess_codec_video
+from vllm.transformers_utils.config import get_config
 
 DEFAULT_MODEL = (
     "/sn-post/kckczhang/output/"
@@ -165,7 +167,7 @@ def _load_schedule(path: str | None, question: str, start_second: int):
 @dataclass
 class _Sample:
     codec: object
-    audio: np.ndarray
+    audio: np.ndarray | None
     scheduled_text: dict[int, list[str]]
     n_video_windows: int
     total_windows: int
@@ -176,7 +178,9 @@ class _Sample:
     frame_cursor: int = 0
 
     def mm_data(self) -> dict[str, object]:
-        data: dict[str, object] = {"audio": list(self.audio_items)}
+        data: dict[str, object] = {}
+        if self.audio_items:
+            data["audio"] = list(self.audio_items)
         if self.video_items:
             data["video"] = _batch_video(self.video_items)
         return data
@@ -188,11 +192,24 @@ def _build_sample(
     args: argparse.Namespace,
 ) -> _Sample:
     codec = _prepare_video(video_path, args.sample_fps, args.max_duration)
-    audio = load_video_audio(video_path)
-    if args.max_duration is not None:
+    config = get_config(args.model, trust_remote_code=False)
+    audio = load_video_audio(video_path) if config.enable_audio else None
+    if audio is not None and args.max_duration is not None:
         audio = audio[: round(args.max_duration * SAMPLE_RATE)]
     scheduled = _load_schedule(messages_json, args.question, args.start_second)
-    n_video_windows = math.ceil(len(audio) / SAMPLE_RATE)
+    if audio is not None:
+        duration = len(audio) / SAMPLE_RATE
+    else:
+        with av.open(video_path) as container:
+            stream = container.streams.video[0]
+            duration = (
+                float(stream.duration * stream.time_base)
+                if stream.duration is not None
+                else float(container.duration or 0) / av.time_base
+            )
+        if args.max_duration is not None:
+            duration = min(duration, args.max_duration)
+    n_video_windows = math.ceil(duration)
     last_ask = max(scheduled, default=args.start_second)
     total_windows = max(n_video_windows, last_ask + 1)
     return _Sample(
@@ -225,13 +242,14 @@ def _advance_window(
     )
     if not blocks:
         video = None
-    start = second * SAMPLE_RATE
-    segment = sample.audio[start : start + SAMPLE_RATE]
-    if len(segment) < SAMPLE_RATE:
-        segment = np.pad(segment, (0, SAMPLE_RATE - len(segment)))
+    if config.enable_audio:
+        start = second * SAMPLE_RATE
+        segment = sample.audio[start : start + SAMPLE_RATE]
+        if len(segment) < SAMPLE_RATE:
+            segment = np.pad(segment, (0, SAMPLE_RATE - len(segment)))
+        sample.audio_items.append(segment)
     text = " ".join(sample.scheduled_text.get(second, []))
-    window_ids = _window_prompt(tokenizer, blocks, True, text)
-    sample.audio_items.append(segment)
+    window_ids = _window_prompt(tokenizer, blocks, config.enable_audio, text)
     if video is not None:
         sample.video_items.append(video)
     return window_ids, blocks, text
@@ -251,6 +269,10 @@ def run(args: argparse.Namespace) -> None:
     ]
     max_windows = max(sample.total_windows for sample in samples)
 
+    config = get_config(args.model, trust_remote_code=False)
+    mm_limits = {"video": max_windows}
+    if config.enable_audio:
+        mm_limits["audio"] = max_windows
     llm = LLM(
         model=args.model,
         enforce_eager=True,
@@ -258,7 +280,7 @@ def run(args: argparse.Namespace) -> None:
         max_num_seqs=args.max_num_seqs or len(samples),
         gpu_memory_utilization=args.gpu_memory_utilization,
         tensor_parallel_size=args.tensor_parallel_size,
-        limit_mm_per_prompt={"video": max_windows, "audio": max_windows},
+        limit_mm_per_prompt=mm_limits,
         mm_processor_cache_gb=args.mm_processor_cache_gb,
         enable_mm_embeds=True,
     )
