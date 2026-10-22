@@ -252,6 +252,7 @@ class AeroRealtimeStreamConfig(AeroRealtimeConfig):
         enable_audio: bool = True,
         rt_13hz_token_index: int | None = None,
         rt_25hz_token_index: int | None = None,
+        rt_50hz_token_index: int | None = None,
         rt_fill_token_index: int | None = None,
         codec_patch_size: int = 16,
         codec_block_size: int = 2,
@@ -270,6 +271,7 @@ class AeroRealtimeStreamConfig(AeroRealtimeConfig):
         self.enable_audio = bool(enable_audio)
         self.rt_13hz_token_index = rt_13hz_token_index
         self.rt_25hz_token_index = rt_25hz_token_index
+        self.rt_50hz_token_index = rt_50hz_token_index
         self.rt_fill_token_index = rt_fill_token_index
         self.codec_patch_size = int(codec_patch_size)
         self.codec_block_size = int(codec_block_size)

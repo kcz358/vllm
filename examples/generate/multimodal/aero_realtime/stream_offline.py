@@ -101,14 +101,18 @@ def _window_prompt(tokenizer, video_blocks: int, audio: bool, text: str) -> list
     return ids
 
 
+def _text_rates(config) -> dict[int, int]:
+    return {
+        token_id: hz
+        for hz in (13, 25, 50)
+        if (token_id := getattr(config, f"rt_{hz}hz_token_index", None)) is not None
+    }
+
+
 def _format_window(tokenizer, token_ids: list[int], config) -> str:
     if not token_ids or token_ids[0] == config.rt_pad_token_index:
         return ""
-    rates = {
-        config.rt_13hz_token_index: 13,
-        config.rt_25hz_token_index: 25,
-    }
-    rate = rates.get(token_ids[0])
+    rate = _text_rates(config).get(token_ids[0])
     if rate is None:
         return tokenizer.decode(token_ids, skip_special_tokens=True)
     content = token_ids[1 : rate + 1]
@@ -286,21 +290,14 @@ def run(args: argparse.Namespace) -> None:
     )
     tokenizer = llm.get_tokenizer()
     config = llm.model_config.hf_config
+    rates = _text_rates(config)
     decision_params = SamplingParams(
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
         max_tokens=1,
-        allowed_token_ids=[
-            config.rt_pad_token_index,
-            config.rt_13hz_token_index,
-            config.rt_25hz_token_index,
-        ],
+        allowed_token_ids=[config.rt_pad_token_index, *rates],
     )
-    rates = {
-        config.rt_13hz_token_index: 13,
-        config.rt_25hz_token_index: 25,
-    }
 
     inference_start = time.perf_counter()
     prefill_seconds = min(args.start_second, max_windows)

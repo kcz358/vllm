@@ -26,13 +26,9 @@ Key facts:
     ``ceil(mel_frames / 2)`` audio tokens. At 16 kHz this is **25 audio tokens
     per 1-second window** (NOT 1). Confirmed empirically:
     ``AeroRealtimeStreamProcessor`` on 1.0s -> ``chunks_per_item=[25]``.
-  - ``<decision>`` is constrained to ``{rt_pad, rt_13hz, rt_25hz}``:
-      * ``rt_pad``   -> silence; the window is exactly ONE token.
-      * ``rt_13hz``  -> speaks; followed by 13 content tokens.
-      * ``rt_25hz``  -> speaks; followed by 25 content tokens.
+  - ``<decision>`` is ``rt_pad`` (silence) or a configured text rate token:
+    ``rt_{13,25,50}hz`` generates that many content tokens per second.
     Content shorter than the rate is padded with ``rt_fill`` then ``eos``.
-  - Rate token ids (stream ckpt): rt_pad=151673, rt_13hz=151676, rt_25hz=151677,
-    rt_fill=151678, eos=151645.
 
 So the full autoregressive sequence is:
 
@@ -151,14 +147,18 @@ def _window_prompt(tokenizer, video_blocks: int, audio: bool, text: str) -> list
     return ids
 
 
+def _text_rates(config) -> dict[int, int]:
+    return {
+        token_id: hz
+        for hz in (13, 25, 50)
+        if (token_id := getattr(config, f"rt_{hz}hz_token_index", None)) is not None
+    }
+
+
 def _format_window(tokenizer, token_ids: list[int], config) -> str:
     if not token_ids or token_ids[0] == config.rt_pad_token_index:
         return ""
-    rates = {
-        config.rt_13hz_token_index: 13,
-        config.rt_25hz_token_index: 25,
-    }
-    rate = rates.get(token_ids[0])
+    rate = _text_rates(config).get(token_ids[0])
     if rate is None:
         return tokenizer.decode(token_ids, skip_special_tokens=True)
     content = token_ids[1 : rate + 1]
@@ -288,16 +288,13 @@ async def run_stream(args: argparse.Namespace) -> None:
     )
     tokenizer = engine.tokenizer
     config = engine.model_config.hf_config
+    rates = _text_rates(config)
     decision_params = SamplingParams(
         temperature=args.temperature,
         top_k=args.top_k,
         top_p=args.top_p,
         max_tokens=1,
-        allowed_token_ids=[
-            config.rt_pad_token_index,
-            config.rt_13hz_token_index,
-            config.rt_25hz_token_index,
-        ],
+        allowed_token_ids=[config.rt_pad_token_index, *rates],
         output_kind=RequestOutputKind.DELTA,
         skip_clone=True,
     )
@@ -311,10 +308,6 @@ async def run_stream(args: argparse.Namespace) -> None:
             skip_clone=True,
         )
 
-    rates = {
-        config.rt_13hz_token_index: 13,
-        config.rt_25hz_token_index: 25,
-    }
     inference_start = time.perf_counter()
 
     async def inputs(sample: _Sample) -> AsyncGenerator[StreamingInput, None]:
