@@ -1837,26 +1837,20 @@ class LlavaOnevision2MultiModalProcessor(
         # codec_video_paths); fall back to _codec_fps_for only if the processor
         # didn't populate codec_fps (older model snapshots).
         processor_fps = data.pop("codec_fps", None)
-        per_video_canvas_counts: list[int] = []
+        if len(codec_video_paths) != 1:
+            raise ValueError("OV2 codec backend supports one video per prompt")
         per_video_fps: list[float] = []
-        grid_offset = 0
         for idx, video_path in enumerate(codec_video_paths):
-            num_canvases = self._count_canvases_for_video(
-                patch_positions, video_grid_thw, 0, grid_offset
-            )
-            per_video_canvas_counts.append(num_canvases)
             if processor_fps is not None and idx < len(processor_fps):
                 per_video_fps.append(float(processor_fps[idx]))
             else:
                 per_video_fps.append(_codec_fps_for(video_path, hf_processor))
-            grid_offset += num_canvases
 
+        # Counts grid_thw rows (HF merges a video's canvases into one row), not canvases.
         data["video_num_frames"] = torch.tensor(
-            per_video_canvas_counts, dtype=torch.long
+            [video_grid_thw.shape[0]], dtype=torch.long
         )
-        data["video_is_codec"] = torch.ones(
-            (len(per_video_canvas_counts),), dtype=torch.long
-        )
+        data["video_is_codec"] = torch.ones((1,), dtype=torch.long)
         # Stored as scaled int64 (fps * 1e9 rounded) because vLLM casts
         # all float MM fields to model dtype (bfloat16), which rounds
         # 29.97003 fps to 30.0 and shifts every timestamp tag by ~0.1s.
@@ -1869,18 +1863,6 @@ class LlavaOnevision2MultiModalProcessor(
         # empty per-video list (frames-backend populates it, codec ignores it).
         data["frame_timestamps"] = _pack_timestamps([[] for _ in codec_video_paths])
         return data
-
-    def _count_canvases_for_video(
-        self,
-        patch_positions: torch.Tensor,
-        video_grid_thw: torch.Tensor,
-        canvas_offset: int,
-        grid_offset: int,
-    ) -> int:
-        # Single-video case: every remaining grid row belongs to this video.
-        # HF merges per-canvas rows into one [N,H,W] row per video, so the
-        # canvas count lives in the t-dim, not shape[0].
-        return int(video_grid_thw[grid_offset:, 0].sum().item())
 
     def _get_prompt_updates(
         self,
