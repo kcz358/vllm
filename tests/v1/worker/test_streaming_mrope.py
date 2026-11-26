@@ -6,8 +6,8 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.model_executor.models.aero_realtime_stream import (
-    AeroRealtimeStreamForConditionalGeneration,
+from vllm.model_executor.models.tilestream import (
+    TileStreamForConditionalGeneration,
 )
 from vllm.v1.worker.gpu.mm.encoder_cache import EncoderCache
 from vllm.v1.worker.gpu.mm.rope import RopeState
@@ -53,8 +53,8 @@ def video(offset):
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA buffers required")
 def test_streaming_tail_matches_full_positions_and_reused_slot():
-    model = AeroRealtimeStreamForConditionalGeneration.__new__(
-        AeroRealtimeStreamForConditionalGeneration
+    model = TileStreamForConditionalGeneration.__new__(
+        TileStreamForConditionalGeneration
     )
     torch.nn.Module.__init__(model)
     model.config = SimpleNamespace(codec_block_size=2)

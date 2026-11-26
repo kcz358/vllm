@@ -158,7 +158,7 @@ class AeroRealtimeConfig(PretrainedConfig):
         if backbone_family == "qwen3_vl":
             text_config_cls = Qwen3VLTextConfig
             vision_config_cls = Qwen3VLVisionConfig
-        elif backbone_family == "qwen3_5" and self.model_type == "aero_realtime_stream":
+        elif backbone_family == "qwen3_5" and self.model_type == "tilestream":
             text_config_cls = Qwen3_5TextConfig
             vision_config_cls = Qwen3_5VisionConfig
         else:
@@ -243,40 +243,6 @@ class AeroRealtimeConfig(PretrainedConfig):
         super().__init__(tie_word_embeddings=tie_word_embeddings, **kwargs)
 
 
-class AeroRealtimeStreamConfig(AeroRealtimeConfig):
-    model_type = "aero_realtime_stream"
-
-    def __init__(
-        self,
-        *args,
-        enable_audio: bool = True,
-        rt_13hz_token_index: int | None = None,
-        rt_25hz_token_index: int | None = None,
-        rt_50hz_token_index: int | None = None,
-        rt_fill_token_index: int | None = None,
-        codec_patch_size: int = 16,
-        codec_block_size: int = 2,
-        codec_temporal_patch_size: int = 2,
-        require_explicit_position_ids: bool = True,
-        **kwargs,
-    ) -> None:
-        super().__init__(*args, **kwargs)
-        if self.backbone_family == "qwen3_5":
-            self.architectures = [
-                "AeroRealtimeStreamQwen3_5ForConditionalGeneration"
-                if arch == "AeroRealtimeStreamForConditionalGeneration"
-                else arch
-                for arch in (self.architectures or [])
-            ]
-        self.enable_audio = bool(enable_audio)
-        self.rt_13hz_token_index = rt_13hz_token_index
-        self.rt_25hz_token_index = rt_25hz_token_index
-        self.rt_50hz_token_index = rt_50hz_token_index
-        self.rt_fill_token_index = rt_fill_token_index
-        self.codec_patch_size = int(codec_patch_size)
-        self.codec_block_size = int(codec_block_size)
-        self.codec_temporal_patch_size = int(codec_temporal_patch_size)
-        self.require_explicit_position_ids = bool(require_explicit_position_ids)
 
 
 AutoConfig.register(
@@ -289,15 +255,9 @@ AutoConfig.register(
     AeroRealtimeConfig,
     exist_ok=True,
 )
-AutoConfig.register(
-    AeroRealtimeStreamConfig.model_type,
-    AeroRealtimeStreamConfig,
-    exist_ok=True,
-)
 
 
 __all__ = [
     "AeroRealtimeAudioEncoderConfig",
     "AeroRealtimeConfig",
-    "AeroRealtimeStreamConfig",
 ]

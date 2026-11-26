@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 
-"""Streaming Aero Realtime Stream QA.
+"""Streaming TileStream QA.
 
 ==============================================================================
 Causal structure (authoritative; matches training layout)
 ==============================================================================
 
-Model: ``AeroRealtimeStreamForConditionalGeneration``
-(``model_type=aero_realtime_stream``, subclasses the codec model). This is
+Model: ``TileStreamForConditionalGeneration``
+(``model_type=tilestream``, subclasses the codec model). This is
 "codec + decoupled prompt/audio": codec streaming and aero-realtime share the
 same causal co-stream, only vision changes from sampled frames to codec patches;
 stream additionally detaches the prompt/audio-token binding and advances one
@@ -25,7 +25,7 @@ Key facts:
   - The single ``<|audio_pad|>`` placeholder is EXPANDED by the processor into
     ``ceil(mel_frames / 2)`` audio tokens. At 16 kHz this is **25 audio tokens
     per 1-second window** (NOT 1). Confirmed empirically:
-    ``AeroRealtimeStreamProcessor`` on 1.0s -> ``chunks_per_item=[25]``.
+    ``TileStreamProcessor`` on 1.0s -> ``chunks_per_item=[25]``.
   - ``<decision>`` is ``rt_pad`` (silence) or a configured text rate token:
     ``rt_{13,25,50}hz`` generates that many content tokens per second.
     Content shorter than the rate is padded with ``rt_fill`` then ``eos``.
@@ -35,8 +35,8 @@ So the full autoregressive sequence is:
     [video_1][audio_1 x25][dec_1 (+ content_1)] [video_2][audio_2 x25][dec_2 ...] ...
 
 Ground truth for the training-side layout:
-  aero-realtime/src/aero_realtime/dataset/aero_realtime_stream/processor.py
-    -> AeroRealtimeStreamDataProcessor._build_codec_sequence
+  tilestream/src/tilestream/dataset/tilestream/processor.py
+    -> TileStreamDataProcessor._build_codec_sequence
 
 ==============================================================================
 Incremental inference and batching
@@ -80,7 +80,7 @@ from codec_utils import SAMPLE_RATE, load_video_audio, preprocess_codec_video
 
 DEFAULT_MODEL = (
     "/sn-post/kckczhang/output/"
-    "aero_realtime_stream_qwen3_vl_friz/checkpoint-250"
+    "tilestream_qwen3_vl_friz/checkpoint-250"
 )
 DEFAULT_VIDEO = "/sn-post/kckczhang/aero-realtime/assets/demo.mp4"
 
@@ -91,7 +91,7 @@ def _extend_rope_cache(config, max_position_embeddings: int):
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="Streaming Aero Realtime Stream QA")
+    parser = argparse.ArgumentParser(description="Streaming TileStream QA")
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
         "--video-path",
@@ -173,7 +173,7 @@ def _prepare_video(path: str, sample_fps: float, max_duration: float | None):
         except RuntimeError as exc:
             if "missing bitcost data" not in str(exc):
                 raise
-    with tempfile.TemporaryDirectory(prefix="aero-stream-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tilestream-") as directory:
         converted = f"{directory}/video.mp4"
         command = ["ffmpeg", "-y", "-loglevel", "error", "-i", path]
         if max_duration is not None:
@@ -446,7 +446,7 @@ async def run_stream(args: argparse.Namespace) -> None:
         async for output in engine.generate(
             inputs(sample),
             decision_params,
-            f"aero-stream-{sample.index}-{uuid.uuid4()}",
+            f"tilestream-{sample.index}-{uuid.uuid4()}",
         ):
             if not output.outputs:
                 continue

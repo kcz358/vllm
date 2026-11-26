@@ -346,13 +346,13 @@ _MULTIMODAL_MODELS = {
         "aero_realtime",
         "AeroRealtimeForConditionalGeneration",
     ),
-    "AeroRealtimeStreamForConditionalGeneration": (
-        "aero_realtime_stream",
-        "AeroRealtimeStreamForConditionalGeneration",
+    "TileStreamForConditionalGeneration": (
+        "tilestream",
+        "TileStreamForConditionalGeneration",
     ),
-    "AeroRealtimeStreamQwen3_5ForConditionalGeneration": (
-        "aero_realtime_stream",
-        "AeroRealtimeStreamQwen3_5ForConditionalGeneration",
+    "TileStreamQwen3_5ForConditionalGeneration": (
+        "tilestream",
+        "TileStreamQwen3_5ForConditionalGeneration",
     ),
     "AriaForConditionalGeneration": ("aria", "AriaForConditionalGeneration"),
     "AudioFlamingo3ForConditionalGeneration": (

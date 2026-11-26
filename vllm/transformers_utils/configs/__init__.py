@@ -19,9 +19,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
         "vllm.transformers_utils.configs.aero_realtime"
     ),
     "AeroRealtimeConfig": "vllm.transformers_utils.configs.aero_realtime",
-    "AeroRealtimeStreamConfig": (
-        "vllm.transformers_utils.configs.aero_realtime"
-    ),
+    "TileStreamConfig": "vllm.transformers_utils.configs.tilestream",
     "AfmoeConfig": "vllm.transformers_utils.configs.afmoe",
     "AXK1Config": "vllm.transformers_utils.configs.AXK1",
     "BagelConfig": "vllm.transformers_utils.configs.bagel",
@@ -115,7 +113,7 @@ _CLASS_TO_MODULE: dict[str, str] = {
 
 __all__ = [
     "AeroRealtimeConfig",
-    "AeroRealtimeStreamConfig",
+    "TileStreamConfig",
     "AeroRealtimeAudioEncoderConfig",
     "AfmoeConfig",
     "AXK1Config",

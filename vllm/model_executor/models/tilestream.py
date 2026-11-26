@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import math
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
@@ -48,9 +47,9 @@ from vllm.multimodal.parse import (
 )
 from vllm.multimodal.processing import PromptReplacement, PromptUpdate
 from vllm.sequence import IntermediateTensors
-from vllm.transformers_utils.configs.aero_realtime import AeroRealtimeStreamConfig
+from vllm.transformers_utils.configs.tilestream import TileStreamConfig
 from vllm.transformers_utils.processor import cached_get_processor
-from vllm.transformers_utils.processors.aero_realtime import AeroRealtimeProcessor
+from vllm.transformers_utils.processors.tilestream import TileStreamProcessor
 from vllm.utils.cache import LRUCache
 from vllm.utils.torch_utils import async_tensor_h2d
 
@@ -85,7 +84,7 @@ def _stream_video_field_config(
     }
 
 
-class AeroRealtimeStreamMultiModalDataParser(MultiModalDataParser):
+class TileStreamMultiModalDataParser(MultiModalDataParser):
     def _parse_video_data(self, data: object) -> ModalityDataItems[Any, Any] | None:
         if isinstance(data, dict):
             fields = {
@@ -106,57 +105,13 @@ class AeroRealtimeStreamMultiModalDataParser(MultiModalDataParser):
         return super()._parse_video_data(data)
 
 
-class AeroRealtimeStreamProcessor(AeroRealtimeProcessor):
-    def _get_num_audio_tokens(self, mel_frames: int) -> int:
-        return max(1, math.ceil(mel_frames / 2))
+class TileStreamProcessingInfo(AeroRealtimeProcessingInfo):
+    def get_hf_config(self) -> TileStreamConfig:
+        return self.ctx.get_hf_config(TileStreamConfig)
 
-    def _uses_text_stream_ids(self) -> bool:
-        return False
-
-    def _process_audio(self, audio, fe_kwargs, sampling_rate):
-        audio_list = [audio] if not isinstance(audio, list) else audio
-        sr = sampling_rate or self.feature_extractor.sampling_rate
-        features = []
-        masks = []
-        counts = []
-        for waveform in audio_list:
-            valid = min(len(waveform), sr)
-            waveform = torch.as_tensor(waveform).float().numpy()
-            if valid < sr:
-                waveform = nn.functional.pad(
-                    torch.from_numpy(waveform), (0, sr - valid)
-                ).numpy()
-            out = self.feature_extractor(
-                [waveform],
-                sampling_rate=sr,
-                padding="longest",
-                return_attention_mask=True,
-                **fe_kwargs,
-            )
-            feature = torch.as_tensor(out["input_features"])
-            mel_length = max(2, math.ceil(valid / sr * 100))
-            mel_length -= mel_length % 2
-            mask = torch.arange(feature.shape[-1] // 2) < mel_length // 2
-            features.append(feature[0])
-            masks.append(mask.long())
-            counts.append(mel_length // 4)
-        return (
-            {
-                "input_features": torch.stack(features),
-                "audio_attention_mask": torch.stack(masks),
-            },
-            torch.tensor(counts),
-            [count * 4 for count in counts],
-        )
-
-
-class AeroRealtimeStreamProcessingInfo(AeroRealtimeProcessingInfo):
-    def get_hf_config(self) -> AeroRealtimeStreamConfig:
-        return self.ctx.get_hf_config(AeroRealtimeStreamConfig)
-
-    def get_hf_processor(self, **kwargs: object) -> AeroRealtimeStreamProcessor:
+    def get_hf_processor(self, **kwargs: object) -> TileStreamProcessor:
         kwargs.pop("aero_text_stream_id", None)
-        return self.ctx.get_hf_processor(AeroRealtimeStreamProcessor, **kwargs)
+        return self.ctx.get_hf_processor(TileStreamProcessor, **kwargs)
 
     def get_feature_extractor(
         self, **kwargs: object
@@ -175,7 +130,7 @@ class AeroRealtimeStreamProcessingInfo(AeroRealtimeProcessingInfo):
             if self.get_hf_config().enable_audio
             else None
         )
-        parser = AeroRealtimeStreamMultiModalDataParser(
+        parser = TileStreamMultiModalDataParser(
             target_sr=target_sr,
             target_channels=1,
         )
@@ -205,7 +160,7 @@ class AeroRealtimeStreamProcessingInfo(AeroRealtimeProcessingInfo):
         return parser
 
 
-class AeroRealtimeStreamMultiModalProcessor(AeroRealtimeMultiModalProcessor):
+class TileStreamMultiModalProcessor(AeroRealtimeMultiModalProcessor):
     def _get_mm_fields_config(
         self,
         hf_inputs: BatchFeature,
@@ -285,7 +240,7 @@ class ChunkedQwen2AudioEncoder(Qwen2AudioEncoder):
         return BaseModelOutput(last_hidden_state=self.layer_norm(hidden))
 
 
-class AeroRealtimeSparseVisionTransformer(Qwen3_VisionTransformer):
+class TileStreamSparseVisionTransformer(Qwen3_VisionTransformer):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._sparse_grid_cache = LRUCache(capacity=16)
@@ -419,11 +374,11 @@ class AeroRealtimeSparseVisionTransformer(Qwen3_VisionTransformer):
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    AeroRealtimeStreamMultiModalProcessor,
-    info=AeroRealtimeStreamProcessingInfo,
+    TileStreamMultiModalProcessor,
+    info=TileStreamProcessingInfo,
     dummy_inputs=AeroRealtimeDummyInputsBuilder,
 )
-class AeroRealtimeStreamForConditionalGeneration(
+class TileStreamForConditionalGeneration(
     AeroRealtimeForConditionalGeneration
 ):
     supports_incremental_mrope = True
@@ -431,7 +386,7 @@ class AeroRealtimeStreamForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "model"):
         nn.Module.__init__(self)
-        config: AeroRealtimeStreamConfig = vllm_config.model_config.hf_config
+        config: TileStreamConfig = vllm_config.model_config.hf_config
         self.config = config
         self.model_config = vllm_config.model_config
         self.multimodal_config = vllm_config.model_config.multimodal_config
@@ -439,13 +394,13 @@ class AeroRealtimeStreamForConditionalGeneration(
             self.model_config.model,
             revision=self.model_config.revision,
             trust_remote_code=self.model_config.trust_remote_code,
-            processor_cls=AeroRealtimeStreamProcessor,
+            processor_cls=TileStreamProcessor,
         ).video_processor
         self.supports_mm_encoder_reordering = vllm_config.lora_config is None
         self.use_data_parallel = self.multimodal_config.mm_encoder_tp_mode == "data"
         self._init_video_pruning(self.multimodal_config)
         with self._mark_tower_model(vllm_config, {"image", "video"}):
-            self.visual = AeroRealtimeSparseVisionTransformer(
+            self.visual = TileStreamSparseVisionTransformer(
                 config.vision_config,
                 norm_eps=getattr(config, "rms_norm_eps", 1e-6),
                 quant_config=vllm_config.quant_config,
@@ -750,19 +705,19 @@ class AeroRealtimeStreamForConditionalGeneration(
 
 
 @MULTIMODAL_REGISTRY.register_processor(
-    AeroRealtimeStreamMultiModalProcessor,
-    info=AeroRealtimeStreamProcessingInfo,
+    TileStreamMultiModalProcessor,
+    info=TileStreamProcessingInfo,
     dummy_inputs=AeroRealtimeDummyInputsBuilder,
 )
-class AeroRealtimeStreamQwen3_5ForConditionalGeneration(
-    AeroRealtimeStreamForConditionalGeneration, IsHybrid
+class TileStreamQwen3_5ForConditionalGeneration(
+    TileStreamForConditionalGeneration, IsHybrid
 ):
     packed_modules_mapping = (
-        AeroRealtimeStreamForConditionalGeneration.packed_modules_mapping
+        TileStreamForConditionalGeneration.packed_modules_mapping
         | Qwen3_5ForCausalLM.packed_modules_mapping
     )
     hf_to_vllm_mapper = (
-        AeroRealtimeStreamForConditionalGeneration.hf_to_vllm_mapper
+        TileStreamForConditionalGeneration.hf_to_vllm_mapper
         | WeightsMapper(orig_to_new_prefix={"mtp.": None})
     )
 
@@ -783,6 +738,6 @@ class AeroRealtimeStreamQwen3_5ForConditionalGeneration(
 
 
 __all__ = [
-    "AeroRealtimeStreamForConditionalGeneration",
-    "AeroRealtimeStreamQwen3_5ForConditionalGeneration",
+    "TileStreamForConditionalGeneration",
+    "TileStreamQwen3_5ForConditionalGeneration",
 ]

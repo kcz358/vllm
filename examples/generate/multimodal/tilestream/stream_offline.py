@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
-"""Offline batched multi-turn Aero Realtime Stream QA.
+"""Offline batched multi-turn TileStream QA.
 
 Same causal layout as ``stream_streaming.py`` (one window == one second,
 ``[video][audio x25][text][decision (+ content)]``) but every step re-sends the
@@ -37,14 +37,14 @@ from vllm.transformers_utils.config import get_config
 
 DEFAULT_MODEL = (
     "/sn-post/kckczhang/output/"
-    "aero_realtime_stream_qwen3_vl_friz/checkpoint-250"
+    "tilestream_qwen3_vl_friz/checkpoint-250"
 )
 DEFAULT_VIDEO = "/sn-post/kckczhang/aero-realtime/assets/demo.mp4"
 
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Offline batched Aero Realtime Stream QA"
+        description="Offline batched TileStream QA"
     )
     parser.add_argument("--model", default=DEFAULT_MODEL)
     parser.add_argument(
@@ -136,7 +136,7 @@ def _prepare_video(path: str, sample_fps: float, max_duration: float | None):
         except RuntimeError as exc:
             if "missing bitcost data" not in str(exc):
                 raise
-    with tempfile.TemporaryDirectory(prefix="aero-stream-") as directory:
+    with tempfile.TemporaryDirectory(prefix="tilestream-") as directory:
         converted = f"{directory}/video.mp4"
         command = ["ffmpeg", "-y", "-loglevel", "error", "-i", path]
         if max_duration is not None:
