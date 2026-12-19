@@ -118,10 +118,8 @@ class AeroRealtimeAudioEncoderConfig(PretrainedConfig):
 class AeroRealtimeConfig(PretrainedConfig):
     """AeroRealtime top-level config.
 
-    Text + vision use Qwen3-VL or, for stream models, Qwen3.5. Audio defaults to the
-    Aero realtime audio encoder defined above. ``downsample_factor`` is
-    propagated into ``audio_config.block_pool_size`` so the vllm audio
-    attention layers can size their per-LM-slot block correctly.
+    ``audio_causal_window`` enables experimental causal audio attention when
+    positive, in post-convolution frames (50 frames/s for 10 ms mel hops).
     """
 
     model_type = "aero_realtime"
@@ -141,6 +139,7 @@ class AeroRealtimeConfig(PretrainedConfig):
         projector_hidden_act: str = "gelu",
         audio_length_per_tok: int = 8,
         downsample_factor: int = 4,
+        audio_causal_window: int = 0,
         audio_token_index: int = 151671,
         audio_start_token_index: int = 151669,
         audio_end_token_index: int = 151670,
@@ -170,6 +169,9 @@ class AeroRealtimeConfig(PretrainedConfig):
         self.projector_hidden_act = projector_hidden_act
         self.audio_length_per_tok = audio_length_per_tok
         self.downsample_factor = downsample_factor
+        if type(audio_causal_window) is not int or audio_causal_window < 0:
+            raise ValueError("audio_causal_window must be a nonnegative integer")
+        self.audio_causal_window = audio_causal_window
 
         self.audio_token_index = audio_token_index
         self.audio_start_token_index = audio_start_token_index

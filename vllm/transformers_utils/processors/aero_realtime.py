@@ -115,6 +115,7 @@ class AeroRealtimeProcessor(ProcessorMixin):
         "downsample_factor",
         "audio_length_per_tok",
         "chunk_audio",
+        "causal_audio",
         "image_token",
         "video_token",
         "audio_token",
@@ -158,6 +159,7 @@ class AeroRealtimeProcessor(ProcessorMixin):
         rt_pad_token: str = "<|rt_pad|>",
         rt_speak_token: str = "<|rt_speak|>",
         rt_end_token: str = "<|rt_end|>",
+        causal_audio: bool = False,
         **kwargs,
     ):
         # Resolve tokens from tokenizer if available, otherwise use defaults
@@ -215,6 +217,7 @@ class AeroRealtimeProcessor(ProcessorMixin):
         self.downsample_factor = downsample_factor
         self.audio_length_per_tok = audio_length_per_tok
         self.chunk_audio = bool(chunk_audio)
+        self.causal_audio = causal_audio
 
         if chat_template is None:
             chat_template = self.default_chat_template

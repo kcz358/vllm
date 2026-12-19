@@ -994,6 +994,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         # Features like batch-sharded sampling derive rank request ownership
         # from the slot index.
         for req_id in sorted(finished_req_ids):
+            if self.encoder_cache is not None:
+                self.encoder_cache.remove_causal_audio(req_id)
             self._remove_request(req_id)
 
     def free_states(self, scheduler_output: SchedulerOutput) -> None:

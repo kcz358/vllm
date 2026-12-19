@@ -286,6 +286,12 @@ class EncoderCacheManager:
         self.freed = []
         return freed
 
+    def evict_freeable(self, mm_hash: str) -> None:
+        if (num_embeds := self.freeable.pop(mm_hash, None)) is not None:
+            del self.cached[mm_hash]
+            self.num_free_slots += num_embeds
+            self.freed.append(mm_hash)
+
     def get_manager_metadata(self) -> EncoderCacheManagerMetadata | None:
         return None
 

@@ -25,9 +25,15 @@ class TileStreamProcessor(AeroRealtimeProcessor):
         masks = []
         counts = []
         for waveform in audio_list:
-            valid = min(len(waveform), sr)
+            valid = len(waveform) if self.causal_audio else min(len(waveform), sr)
             waveform = torch.as_tensor(waveform).float().numpy()
-            if valid < sr:
+            if self.causal_audio:
+                step = 4 * self.feature_extractor.hop_length
+                if not valid or valid % step:
+                    raise ValueError(
+                        f"TileStream causal audio requires multiples of {step} samples"
+                    )
+            elif valid < sr:
                 waveform = nn.functional.pad(
                     torch.from_numpy(waveform), (0, sr - valid)
                 ).numpy()
@@ -39,12 +45,25 @@ class TileStreamProcessor(AeroRealtimeProcessor):
                 **fe_kwargs,
             )
             feature = torch.as_tensor(out["input_features"])
-            mel_length = max(2, math.ceil(valid / sr * 100))
-            mel_length -= mel_length % 2
+            if self.causal_audio:
+                mel_length = valid // self.feature_extractor.hop_length
+            else:
+                mel_length = max(2, math.ceil(valid / sr * 100))
+                mel_length -= mel_length % 2
             mask = torch.arange(feature.shape[-1] // 2) < mel_length // 2
             features.append(feature[0])
             masks.append(mask.long())
             counts.append(mel_length // 4)
+        if self.causal_audio:
+            longest = max(feature.shape[-1] for feature in features)
+            features = [
+                nn.functional.pad(feature, (0, longest - feature.shape[-1]))
+                for feature in features
+            ]
+            masks = [
+                nn.functional.pad(mask, (0, longest // 2 - len(mask)))
+                for mask in masks
+            ]
         return (
             {
                 "input_features": torch.stack(features),

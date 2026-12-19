@@ -400,16 +400,21 @@ class InputProcessor:
             sorted_mm_idxs = argsort_mm_positions(decoder_mm_positions)
 
             mm_features = []
+            causal_audio = getattr(
+                self.model_config.hf_config, "audio_causal_window", 0
+            )
             for modality, idx in sorted_mm_idxs:
                 base_mm_hash = decoder_mm_hashes[modality][idx]
+                identifier = (
+                    f"causal-audio:{random_uuid()}"
+                    if causal_audio and modality == "audio"
+                    else self._get_mm_identifier(base_mm_hash, lora_request)
+                )
                 mm_features.append(
                     MultiModalFeatureSpec(
                         data=decoder_mm_inputs[modality][idx],
                         modality=modality,
-                        identifier=self._get_mm_identifier(
-                            base_mm_hash,
-                            lora_request,
-                        ),
+                        identifier=identifier,
                         mm_position=decoder_mm_positions[modality][idx],
                         mm_hash=base_mm_hash,
                     )

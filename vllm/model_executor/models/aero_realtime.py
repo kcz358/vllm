@@ -9,8 +9,7 @@ from typing import Annotated, Any, Literal
 import numpy as np
 import torch
 from torch import nn
-from transformers import AutoFeatureExtractor, BatchFeature
-from transformers.models.whisper import WhisperFeatureExtractor
+from transformers import BatchFeature
 
 from vllm.config import ModelConfig, VllmConfig
 from vllm.config.multimodal import BaseDummyOptions
@@ -28,6 +27,12 @@ from vllm.model_executor.layers.linear import (
     QKVParallelLinear,
     RowParallelLinear,
 )
+from vllm.model_executor.models.causal_audio import (
+    CausalAudioAttention,
+    CausalAudioState,
+    causal_audio_conv,
+    encode_causal_audio,
+)
 from vllm.model_executor.models.interfaces import (
     MultiModalEmbeddings,
     SupportsMRoPE,
@@ -39,12 +44,12 @@ from vllm.model_executor.models.interfaces import (
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen2_audio import Qwen2AudioFeatureInputs
 from vllm.model_executor.models.qwen3_vl import (
+    Qwen3_VisionTransformer,
     Qwen3LLMForCausalLM,
     Qwen3VLDummyInputsBuilder,
     Qwen3VLForConditionalGeneration,
     Qwen3VLMultiModalProcessor,
     Qwen3VLProcessingInfo,
-    Qwen3_VisionTransformer,
 )
 from vllm.model_executor.models.utils import (
     AutoWeightsLoader,
@@ -141,15 +146,30 @@ class AeroRealtimeProcessingInfo(Qwen3VLProcessingInfo):
         kwargs.pop("aero_text_stream_id", None)
         return self.ctx.get_hf_processor(AeroRealtimeProcessor, **kwargs)
 
-    def get_feature_extractor(self, **kwargs: object) -> WhisperFeatureExtractor:
-        feature_extractor = AutoFeatureExtractor.from_pretrained(
-            self.model_id, **kwargs
-        )
-        assert isinstance(feature_extractor, WhisperFeatureExtractor)
-        return feature_extractor
+    def get_feature_extractor(self, **kwargs: object):
+        return self.get_hf_processor(**kwargs).feature_extractor
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         return {"audio": None, "image": None, "video": None}
+
+    def get_mm_max_tokens_per_item(
+        self, seq_len: int, mm_counts: Mapping[str, int]
+    ) -> Mapping[str, int]:
+        limits = (
+            dict(super().get_mm_max_tokens_per_item(seq_len, mm_counts))
+            if any(mm_counts.get(modality) for modality in ("image", "video"))
+            else {}
+        )
+        if mm_counts.get("audio"):
+            limits["audio"] = self._audio_profile_tokens()
+        return limits
+
+    def _audio_profile_tokens(self) -> int:
+        processor = self.get_hf_processor()
+        extractor = processor.feature_extractor
+        hop = extractor.hop_length
+        frames = (extractor.sampling_rate + hop - 1) // hop
+        return processor._get_num_audio_tokens(frames)
 
 
 class AeroRealtimeDummyInputsBuilder(Qwen3VLDummyInputsBuilder):
@@ -460,8 +480,9 @@ class AeroRealtimeAudioAttention(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        causal_attention: CausalAudioAttention | None = None,
     ) -> torch.Tensor:
         seq_len = hidden_states.shape[0]
         qkv, _ = self.qkv_proj(hidden_states)
@@ -483,16 +504,18 @@ class AeroRealtimeAudioAttention(nn.Module):
         )
         cos, sin = position_embeddings
         q, k = _apply_rotary_pos_emb(q, k, cos, sin)
+        v = v.view(1, seq_len, self.num_local_kv_heads, self.head_dim)
+        if causal_attention is not None:
+            output = causal_attention(q, k, v.transpose(1, 2))
+            output, _ = self.o_proj(output.transpose(1, 2).reshape(seq_len, -1))
+            return output
+
         q = q.transpose(1, 2).reshape(
             1, seq_len, self.num_local_heads, self.head_dim
         )
         k = k.transpose(1, 2).reshape(
             1, seq_len, self.num_local_kv_heads, self.head_dim
         )
-        v = v.view(
-            seq_len, self.num_local_kv_heads, self.head_dim
-        ).unsqueeze(0)
-
         attn_output = self.attn(
             query=q,
             key=k,
@@ -583,13 +606,18 @@ class AeroRealtimeAudioEncoderLayer(nn.Module):
         self,
         hidden_states: torch.Tensor,
         position_embeddings: tuple[torch.Tensor, torch.Tensor],
-        cu_seqlens: torch.Tensor,
+        cu_seqlens: torch.Tensor | None,
         max_seqlen: torch.Tensor | None,
+        causal_attention: CausalAudioAttention | None = None,
     ) -> torch.Tensor:
         residual = hidden_states
         hidden_states = self.self_attn_layer_norm(hidden_states)
         hidden_states = self.self_attn(
-            hidden_states, position_embeddings, cu_seqlens, max_seqlen
+            hidden_states,
+            position_embeddings,
+            cu_seqlens,
+            max_seqlen,
+            causal_attention,
         )
         hidden_states = residual + hidden_states
 
@@ -686,6 +714,19 @@ class AeroRealtimeAudioEncoder(nn.Module):
 
         flat = self.layer_norm(flat)
         return flat.reshape(bn, chunk_enc, hidden_size)
+
+    def forward_causal(self, mel, state: CausalAudioState | None, window: int):
+        x, tails = causal_audio_conv(self.conv1, self.conv2, mel, state)
+        start = state.position if state is not None else 0
+        end = start + x.shape[1]
+        positions = torch.arange(start, end, device=x.device).unsqueeze(0)
+        rope = self.rotary_emb(x, positions)
+        attend = CausalAudioAttention(x, state, window)
+        hidden = x.squeeze(0)
+        for layer in self.layers:
+            hidden = layer(hidden, rope, None, None, attend)
+        hidden = self.layer_norm(hidden).unsqueeze(0)
+        return hidden, CausalAudioState(end, tails, attend.kv)
 
 
 @dataclass
@@ -1031,6 +1072,22 @@ class AeroRealtimeForConditionalGeneration(
                 )
             )
         return tuple(embeddings)
+
+    def embed_causal_audio(self, state: CausalAudioState | None, **kwargs):
+        features = kwargs["input_features"].to(self.audio_tower.conv1.weight.dtype)
+        mel_per_token = 2 * self.config.downsample_factor
+        if features.shape[-1] != mel_per_token:
+            raise ValueError(f"Expected {mel_per_token} mel frames per Aero token")
+        mel = features.transpose(0, 1).flatten(1).unsqueeze(0)
+        hidden, state = encode_causal_audio(
+            self.audio_tower, mel, state, self.config.audio_causal_window, mel_per_token
+        )
+        output = self.multi_modal_projector(hidden.reshape(features.shape[0], -1))
+        if (feedback := kwargs.get("text_stream_ids")) is not None:
+            (output,) = _combine_audio_and_text_embeddings(
+                (output,), feedback, self.language_model.embed_input_ids
+            )
+        return output, state
 
     @staticmethod
     def _iter_multimodal_token_runs(

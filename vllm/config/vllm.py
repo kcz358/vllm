@@ -1650,6 +1650,25 @@ class VllmConfig:
         self._resolve_mm_processor_device()
         self._validate_mm_processor_device()
 
+        if self.model_config and getattr(
+            self.model_config.hf_config, "audio_causal_window", 0
+        ):
+            if (
+                not self.use_v2_model_runner
+                or self.parallel_config.pipeline_parallel_size > 1
+            ):
+                raise ValueError("Causal audio requires Model Runner V2 without PP")
+            if self.cache_config.enable_prefix_caching:
+                raise ValueError("Causal audio requires enable_prefix_caching=False")
+            if (
+                self.ec_transfer_config
+                or self.kv_transfer_config
+                or self.cache_config.kv_offloading_size is not None
+            ):
+                raise ValueError("Causal audio does not support cache transfer")
+            if self.lora_config and self.lora_config.enable_tower_connector_lora:
+                raise ValueError("Causal audio does not support audio tower LoRA")
+
         if self.use_v2_model_runner:
             self._validate_v2_model_runner()
         else:

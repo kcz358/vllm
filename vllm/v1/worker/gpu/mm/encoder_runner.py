@@ -15,6 +15,7 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import (
     get_mm_features_in_window,
+    group_and_batch_mm_items,
     group_and_batch_mm_kwargs,
     set_mm_embedding_modality,
 )
@@ -106,6 +107,33 @@ class EncoderRunner:
                 mm_kwargs.append((mm_feature.modality, mm_feature.data))
 
         return mm_hashes, mm_kwargs
+
+    def execute_causal_audio(
+        self, scheduled_encoder_inputs: dict[str, list[int]]
+    ) -> dict[str, list[int]]:
+        cache = self.encoder_cache
+        remaining: dict[str, list[int]] = {}
+        for req_id, ids in scheduled_encoder_inputs.items():
+            for item in ids:
+                feature = cache.mm_features[req_id][item]
+                if feature.modality != "audio":
+                    remaining.setdefault(req_id, []).append(item)
+                    continue
+                if feature.identifier in cache.encoder_outputs:
+                    continue
+                assert feature.data is not None
+                _, kwargs = next(
+                    group_and_batch_mm_items(
+                        [feature.data], device=self.device, pin_memory=PIN_MEMORY
+                    )
+                )
+                output, state = self.model.embed_causal_audio(
+                    cache.causal_audio_states.get(req_id), **kwargs
+                )
+                if state is not None:
+                    cache.causal_audio_states[req_id] = state
+                cache.encoder_outputs[feature.identifier] = output
+        return remaining
 
     @torch.inference_mode()
     def profile_encoder_cache(

@@ -307,6 +307,9 @@ class Scheduler(SchedulerInterface):
 
         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
         self.use_v2_model_runner = vllm_config.use_v2_model_runner
+        self.use_causal_audio = bool(
+            getattr(vllm_config.model_config.hf_config, "audio_causal_window", 0)
+        )
         mm_config = vllm_config.model_config.multimodal_config
         self.use_incremental_mrope = (
             getattr(
@@ -1453,7 +1456,7 @@ class Scheduler(SchedulerInterface):
             "Only running requests can be preempted"
         )
         self._free_request_blocks(request)
-        self.encoder_cache_manager.free(request)
+        self._free_request_encoder_inputs(request)
         self._inflight_prefills.discard(request)
         request.status = RequestStatus.PREEMPTED
         request.num_computed_tokens = 0
@@ -2514,6 +2517,14 @@ class Scheduler(SchedulerInterface):
 
         return valid_requests
 
+    def _free_request_encoder_inputs(self, request: Request) -> None:
+        self.encoder_cache_manager.free(request)
+        if self.use_causal_audio:
+            # Request-local embeddings cannot outlive the audio KV on preemption.
+            for feature in request.mm_features:
+                if feature.modality == "audio":
+                    self.encoder_cache_manager.evict_freeable(feature.identifier)
+
     def _free_request(
         self, request: Request, delay_free_blocks: bool = False
     ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
@@ -2531,7 +2542,7 @@ class Scheduler(SchedulerInterface):
             ec_delay_free, ec_xfer_params = self.ec_connector.request_finished(request)
             connector_delay_free_blocks |= ec_delay_free
 
-        self.encoder_cache_manager.free(request)
+        self._free_request_encoder_inputs(request)
         request_id = request.request_id
         self.finished_req_ids.add(request_id)
         if self.finished_req_ids_dict is not None:

@@ -26,6 +26,12 @@ from vllm.model_executor.models.aero_realtime import (
     AeroRealtimeMultiModalProcessor,
     AeroRealtimeProcessingInfo,
 )
+from vllm.model_executor.models.causal_audio import (
+    CausalAudioAttention,
+    CausalAudioState,
+    causal_audio_conv,
+    encode_causal_audio,
+)
 from vllm.model_executor.models.interfaces import IsHybrid
 from vllm.model_executor.models.module_mapping import MultiModelKeys
 from vllm.model_executor.models.qwen3_5 import Qwen3_5ForCausalLM
@@ -111,12 +117,20 @@ class TileStreamProcessingInfo(AeroRealtimeProcessingInfo):
 
     def get_hf_processor(self, **kwargs: object) -> TileStreamProcessor:
         kwargs.pop("aero_text_stream_id", None)
-        return self.ctx.get_hf_processor(TileStreamProcessor, **kwargs)
+        return self.ctx.get_hf_processor(
+            TileStreamProcessor,
+            causal_audio=bool(self.get_hf_config().audio_causal_window),
+            **kwargs,
+        )
 
     def get_feature_extractor(
         self, **kwargs: object
     ) -> VoxtralRealtimeFeatureExtractor:
         return self.get_hf_processor(**kwargs).feature_extractor
+
+    def _audio_profile_tokens(self) -> int:
+        extractor = self.get_feature_extractor()
+        return extractor.sampling_rate // (4 * extractor.hop_length)
 
     def get_supported_mm_limits(self) -> Mapping[str, int | None]:
         limits = dict(super().get_supported_mm_limits())
@@ -238,6 +252,41 @@ class ChunkedQwen2AudioEncoder(Qwen2AudioEncoder):
             hidden = layer(hidden, attention_mask=None, **kwargs)
         hidden = self.avg_pooler(hidden.transpose(1, 2)).transpose(1, 2)
         return BaseModelOutput(last_hidden_state=self.layer_norm(hidden))
+
+    def _causal_positions(self, start, end):
+        weight = self.embed_positions.weight
+        if end <= len(weight):
+            return weight[start:end]
+        steps = torch.arange(max(start, len(weight)), end, device=weight.device)
+        half = weight.shape[-1] // 2
+        inv_freq = torch.exp(
+            torch.arange(half, device=weight.device) * (-np.log(10000) / (half - 1))
+        )
+        angles = steps.float()[:, None] * inv_freq
+        extra = torch.cat((angles.sin(), angles.cos()), dim=-1).to(weight.dtype)
+        return torch.cat((weight[start:], extra), dim=0)
+
+    def forward_causal(self, mel, state: CausalAudioState | None, window: int):
+        x, tails = causal_audio_conv(self.conv1, self.conv2, mel, state)
+        start = state.position if state is not None else 0
+        end = start + x.shape[1]
+        hidden = x + self._causal_positions(start, end)
+        attend = CausalAudioAttention(x, state, window)
+        for layer in self.layers:
+            attn = layer.self_attn
+            normed = layer.self_attn_layer_norm(hidden)
+            q = attn._shape(attn.q_proj(normed) * attn.scaling, x.shape[1], 1)
+            k = attn._shape(attn.k_proj(normed), x.shape[1], 1)
+            v = attn._shape(attn.v_proj(normed), x.shape[1], 1)
+            output = attend(q, k, v, scale=1.0)
+            hidden = hidden + attn.out_proj(output.transpose(1, 2).reshape_as(x))
+            normed = layer.final_layer_norm(hidden)
+            hidden = hidden + layer.fc2(layer.activation_fn(layer.fc1(normed)))
+            if hidden.dtype == torch.float16:
+                limit = torch.finfo(hidden.dtype).max - 1000
+                hidden = hidden.clamp(-limit, limit)
+        hidden = self.avg_pooler(hidden.transpose(1, 2)).transpose(1, 2)
+        return self.layer_norm(hidden), CausalAudioState(end, tails, attend.kv)
 
 
 class TileStreamSparseVisionTransformer(Qwen3_VisionTransformer):
@@ -702,6 +751,20 @@ class TileStreamForConditionalGeneration(
         else:
             embeddings = (projected,)
         return embeddings
+
+    def embed_causal_audio(self, state: CausalAudioState | None, **kwargs):
+        mel_per_token = 4
+        count = int(kwargs["audio_chunks_per_item"].item())
+        mel = kwargs["input_features"][..., : count * mel_per_token]
+        if count == 0:
+            return self.multi_modal_projector.weight.new_empty(
+                (0, self.config.hidden_size)
+            ), state
+        mel = mel.to(self.audio_tower.conv1.weight.dtype)
+        hidden, state = encode_causal_audio(
+            self.audio_tower, mel, state, self.config.audio_causal_window, mel_per_token
+        )
+        return self.multi_modal_projector(hidden.squeeze(0)), state
 
 
 @MULTIMODAL_REGISTRY.register_processor(

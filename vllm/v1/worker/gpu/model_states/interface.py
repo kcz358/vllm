@@ -177,6 +177,13 @@ class ModelState(ABC):
         The encode half of `get_mm_embeddings`, without the gather, for callers
         that run no language model.
         """
+        if getattr(self.model_config.hf_config, "audio_causal_window", 0):
+            with self.encoder_runner.timed_encoder_operation(
+                scheduled_encoder_inputs.keys()
+            ):
+                scheduled_encoder_inputs = self.encoder_runner.execute_causal_audio(
+                    scheduled_encoder_inputs
+                )
         mm_hashes, mm_kwargs = self.encoder_runner.prepare_mm_inputs(
             scheduled_encoder_inputs
         )

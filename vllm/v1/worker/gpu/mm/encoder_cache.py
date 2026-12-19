@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import torch
 
+from vllm.model_executor.models.causal_audio import CausalAudioState
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 
 
@@ -14,6 +15,7 @@ class EncoderCache:
         self.num_processed_features: dict[str, int] = {}
         # MM hash -> encoder outputs
         self.encoder_outputs: dict[str, torch.Tensor] = {}
+        self.causal_audio_states: dict[str, CausalAudioState] = {}
 
     def __len__(self) -> int:
         return len(self.encoder_outputs)
@@ -48,6 +50,12 @@ class EncoderCache:
         self.mm_features.pop(req_id, None)
         self.num_processed_features.pop(req_id, None)
 
+    def remove_causal_audio(self, req_id: str) -> None:
+        if self.causal_audio_states.pop(req_id, None) is not None:
+            for feature in self.mm_features.get(req_id, ()):
+                if feature.modality == "audio":
+                    self.encoder_outputs.pop(feature.identifier, None)
+
     def reset_mm_cache(self) -> None:
         """
         Clear the multi-modal cache that was used during profiling,
@@ -63,6 +71,7 @@ class EncoderCache:
         stale embeddings computed with old weights are not reused.
         """
         self.encoder_outputs.clear()
+        self.causal_audio_states.clear()
 
     def free_encoder_cache(self, mm_hash: str) -> None:
         self.encoder_outputs.pop(mm_hash, None)
