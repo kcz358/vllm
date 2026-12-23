@@ -28,9 +28,17 @@ def causal_audio_conv(conv1, conv2, mel, state):
     return x.transpose(1, 2), (tail1, tail2)
 
 
+def _use_flash_causal_audio(x: torch.Tensor) -> bool:
+    return x.is_cuda and x.dtype in (torch.float16, torch.bfloat16)
+
+
 def encode_causal_audio(tower, mel, state, window, mel_per_token):
+    chunk_tokens = 4096 if _use_flash_causal_audio(mel) else 64
+    chunk_mel = chunk_tokens * mel_per_token
+    if mel.shape[-1] <= chunk_mel:
+        return tower.forward_causal(mel, state, window)
     outputs = []
-    for chunk in mel.split(64 * mel_per_token, dim=-1):
+    for chunk in mel.split(chunk_mel, dim=-1):
         output, state = tower.forward_causal(chunk, state, window)
         outputs.append(output)
     return torch.cat(outputs, dim=1), state
@@ -45,8 +53,18 @@ class CausalAudioAttention:
         self.kv: list[tuple[torch.Tensor, torch.Tensor]] = []
         past = state.kv[0][0].shape[-2] if state is not None else 0
         length = x.shape[1]
+        self.past = past
+        self.length = length
+        self.use_flash = _use_flash_causal_audio(x)
         self.mask = None
-        if past or length > window:
+        self._cu_q = None
+        self._cu_k = None
+        if self.use_flash:
+            self._cu_q = torch.tensor([0, length], device=x.device, dtype=torch.int32)
+            self._cu_k = torch.tensor(
+                [0, past + length], device=x.device, dtype=torch.int32
+            )
+        elif past or length > window:
             key = torch.arange(past + length, device=x.device)
             delta = key[past:, None] - key[None, :]
             self.mask = (delta >= 0) & (delta < window)
@@ -58,6 +76,25 @@ class CausalAudioAttention:
             v = torch.cat((past_v, v), dim=-2)
         start = max(0, k.shape[-2] - self.keep)
         self.kv.append((k[..., start:, :].clone(), v[..., start:, :].clone()))
+        if self.use_flash and q.shape[-1] <= 256:
+            from vllm.vllm_flash_attn import flash_attn_varlen_func
+
+            q_fa = q.squeeze(0).transpose(0, 1).contiguous()
+            k_fa = k.squeeze(0).transpose(0, 1).contiguous()
+            v_fa = v.squeeze(0).transpose(0, 1).contiguous()
+            out = flash_attn_varlen_func(
+                q_fa,
+                k_fa,
+                v_fa,
+                max_seqlen_q=self.length,
+                cu_seqlens_q=self._cu_q,
+                max_seqlen_k=self.past + self.length,
+                cu_seqlens_k=self._cu_k,
+                softmax_scale=scale,
+                causal=True,
+                window_size=(self.keep, 0),
+            )
+            return out.transpose(0, 1).unsqueeze(0)
         return F.scaled_dot_product_attention(
             q.contiguous(),
             k.contiguous(),

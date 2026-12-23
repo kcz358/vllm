@@ -114,6 +114,7 @@ class EncoderRunner:
         cache = self.encoder_cache
         remaining: dict[str, list[int]] = {}
         for req_id, ids in scheduled_encoder_inputs.items():
+            audio_features = []
             for item in ids:
                 feature = cache.mm_features[req_id][item]
                 if feature.modality != "audio":
@@ -122,17 +123,34 @@ class EncoderRunner:
                 if feature.identifier in cache.encoder_outputs:
                     continue
                 assert feature.data is not None
-                _, kwargs = next(
-                    group_and_batch_mm_items(
-                        [feature.data], device=self.device, pin_memory=PIN_MEMORY
+                audio_features.append(feature)
+            if not audio_features:
+                continue
+            _, kwargs = next(
+                group_and_batch_mm_items(
+                    [feature.data for feature in audio_features],
+                    device=self.device,
+                    pin_memory=PIN_MEMORY,
+                )
+            )
+            output, state = self.model.embed_causal_audio(
+                cache.causal_audio_states.get(req_id), **kwargs
+            )
+            if state is not None:
+                cache.causal_audio_states[req_id] = state
+            if len(audio_features) == 1:
+                cache.encoder_outputs[audio_features[0].identifier] = output
+            else:
+                counts = [feature.mm_position.length for feature in audio_features]
+                if output.shape[0] != sum(counts):
+                    raise ValueError(
+                        f"Causal audio embedding length {output.shape[0]} "
+                        f"does not match scheduled items total {sum(counts)}"
                     )
-                )
-                output, state = self.model.embed_causal_audio(
-                    cache.causal_audio_states.get(req_id), **kwargs
-                )
-                if state is not None:
-                    cache.causal_audio_states[req_id] = state
-                cache.encoder_outputs[feature.identifier] = output
+                for feature, piece in zip(
+                    audio_features, output.split(counts, dim=0), strict=True
+                ):
+                    cache.encoder_outputs[feature.identifier] = piece
         return remaining
 
     @torch.inference_mode()

@@ -1074,7 +1074,10 @@ class AeroRealtimeForConditionalGeneration(
         return tuple(embeddings)
 
     def embed_causal_audio(self, state: CausalAudioState | None, **kwargs):
-        features = kwargs["input_features"].to(self.audio_tower.conv1.weight.dtype)
+        features = kwargs["input_features"]
+        if isinstance(features, (list, tuple)):
+            features = torch.cat(features, dim=0)
+        features = features.to(self.audio_tower.conv1.weight.dtype)
         mel_per_token = 2 * self.config.downsample_factor
         if features.shape[-1] != mel_per_token:
             raise ValueError(f"Expected {mel_per_token} mel frames per Aero token")
@@ -1084,6 +1087,8 @@ class AeroRealtimeForConditionalGeneration(
         )
         output = self.multi_modal_projector(hidden.reshape(features.shape[0], -1))
         if (feedback := kwargs.get("text_stream_ids")) is not None:
+            if isinstance(feedback, (list, tuple)):
+                feedback = torch.cat([t.reshape(-1) for t in feedback], dim=0)
             (output,) = _combine_audio_and_text_embeddings(
                 (output,), feedback, self.language_model.embed_input_ids
             )

@@ -754,13 +754,26 @@ class TileStreamForConditionalGeneration(
 
     def embed_causal_audio(self, state: CausalAudioState | None, **kwargs):
         mel_per_token = 4
-        count = int(kwargs["audio_chunks_per_item"].item())
-        mel = kwargs["input_features"][..., : count * mel_per_token]
-        if count == 0:
+        counts = [
+            int(c) for c in kwargs["audio_chunks_per_item"].reshape(-1).tolist()
+        ]
+        raw_features = kwargs["input_features"]
+        if isinstance(raw_features, torch.Tensor) and raw_features.ndim == 2:
+            raw_features = [raw_features]
+        pieces = [
+            (feat.squeeze(0) if feat.ndim == 3 else feat)[..., : count * mel_per_token]
+            for feat, count in zip(raw_features, counts, strict=True)
+            if count > 0
+        ]
+        if not pieces:
             return self.multi_modal_projector.weight.new_empty(
                 (0, self.config.hidden_size)
             ), state
-        mel = mel.to(self.audio_tower.conv1.weight.dtype)
+        mel = (
+            torch.cat(pieces, dim=-1)
+            .unsqueeze(0)
+            .to(self.audio_tower.conv1.weight.dtype)
+        )
         hidden, state = encode_causal_audio(
             self.audio_tower, mel, state, self.config.audio_causal_window, mel_per_token
         )
