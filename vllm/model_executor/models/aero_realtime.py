@@ -740,6 +740,7 @@ class AeroRealtimeForConditionalGeneration(
     }
 
     realtime_max_tokens = 1
+    supports_incremental_mrope = True
 
     @classmethod
     def get_placeholder_str(cls, modality: str, i: int) -> str | None:
